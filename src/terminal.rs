@@ -1,0 +1,100 @@
+use std::io::{self, Read, Write};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+pub struct PtyProcess {
+    pub master: Box<dyn MasterPty + Send>,
+    pub reader: Box<dyn Read + Send>,
+    pub writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+}
+
+impl PtyProcess {
+    pub fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn spawn_shell() -> io::Result<PtyProcess> {
+    let shell = login_shell();
+    let mut command = CommandBuilder::new(shell);
+    command.arg("-l");
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    spawn(command)
+}
+
+fn login_shell() -> String {
+    #[cfg(unix)]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|path| path.starts_with('/') && std::path::Path::new(path).is_file())
+            .unwrap_or_else(|| "/bin/sh".to_owned())
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".to_owned())
+    }
+}
+
+fn spawn(command: CommandBuilder) -> io::Result<PtyProcess> {
+    let system = native_pty_system();
+    let pair = system
+        .openpty(PtySize {
+            rows: 36,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    drop(pair.slave);
+    let master = pair.master;
+    let reader = master
+        .try_clone_reader()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let writer = master
+        .take_writer()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(PtyProcess {
+        master,
+        reader,
+        writer,
+        child,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spawn;
+    use portable_pty::CommandBuilder;
+    use std::io::Read;
+
+    #[cfg(unix)]
+    #[test]
+    fn child_process_receives_a_real_terminal() {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.arg("-c");
+        command.arg("test -t 0 && printf PTY_OK");
+        let mut child = spawn(command).unwrap();
+        let mut output = String::new();
+        child.reader.read_to_string(&mut output).unwrap();
+        let status = child.child.wait().unwrap();
+        assert!(status.success());
+        assert!(
+            output.contains("PTY_OK"),
+            "unexpected PTY output: {output:?}"
+        );
+    }
+
+    #[test]
+    fn login_shell_is_an_absolute_executable_path_on_unix() {
+        #[cfg(unix)]
+        assert!(super::login_shell().starts_with('/'));
+    }
+}

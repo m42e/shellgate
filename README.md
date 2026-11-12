@@ -1,0 +1,56 @@
+# Shellgate
+
+Shellgate is a single-host browser terminal backed by a real PTY. It uses xterm.js for terminal rendering, so interactive programs, full-screen TUIs, terminal escape sequences, and tmux work as they do in a normal terminal. Passkeys protect access.
+
+## Build
+
+Install Rust and Node.js, then build the frontend assets and the executable:
+
+```sh
+npm --prefix web ci
+npm --prefix web test
+npm --prefix web run build
+cargo test
+cargo build --release
+```
+
+The resulting `target/release/shellgate` serves all assets from the executable. Node.js and npm are needed only when building or changing the frontend.
+
+## Run locally
+
+```sh
+./target/release/shellgate
+```
+
+Shellgate binds to `127.0.0.1:4173` by default and prints a one-time first-passkey setup code to stderr. Open <http://localhost:4173>, enter that code, and create a passkey. The setup code expires after 15 minutes and is accepted only until the first passkey is registered.
+
+The default state file is `$XDG_STATE_HOME/shellgate/state.json`, or `~/.local/state/shellgate/state.json`. Use `--state PATH` to choose another path.
+
+## Run behind a TLS reverse proxy
+
+For remote access, terminate HTTPS at a trusted reverse proxy and keep Shellgate bound to loopback:
+
+```sh
+./target/release/shellgate \
+  --listen 127.0.0.1:4173 \
+  --origin https://terminal.example.com
+```
+
+Configure the proxy to forward HTTP and WebSocket traffic to `127.0.0.1:4173`, and set the configured origin to the exact public origin. Alternatively, Shellgate can serve TLS itself:
+
+```sh
+./target/release/shellgate \
+  --listen 0.0.0.0:4173 \
+  --origin https://terminal.example.com \
+  --tls-cert /path/to/fullchain.pem \
+  --tls-key /path/to/privkey.pem
+```
+
+Non-loopback listeners require TLS. The app does not trust forwarded headers. Do not expose a plain-HTTP listener to a network: browser passkeys require a secure context (localhost is allowed by browsers).
+
+## Notes
+
+- Authentication challenges are short-lived and single-use. Session cookies are HttpOnly, SameSite=Strict, and Secure when HTTPS is configured.
+- Passkey data is stored with owner-only file and directory permissions on Unix systems. Sessions are in memory and end when the process restarts.
+- Each browser connection receives its own shell PTY. Use `tmux` to keep work running across browser disconnects, then reattach after reconnecting.
+- Fullscreen is available from the toolbar or with Ctrl/Command+Shift+F. Ctrl/Command+Shift+C copies the current selection and Ctrl/Command+Shift+V pastes.

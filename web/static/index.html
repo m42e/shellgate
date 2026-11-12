@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0d1015" />
+    <title>Shellgate</title>
+    <link rel="stylesheet" href="/vendor/xterm.css" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/vendor/xterm.js"></script>
+    <script defer src="/vendor/addon-fit.js"></script>
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <main id="auth-view" class="auth-view" aria-live="polite">
+      <section class="auth-card">
+        <div class="brand-mark" aria-hidden="true">&gt;_</div>
+        <p class="eyebrow">LOCAL SHELL ACCESS</p>
+        <h1>Shellgate</h1>
+        <p class="lede">A real terminal in your browser, protected by a passkey.</p>
+
+        <div id="setup-panel" hidden>
+          <label for="bootstrap-code">One-time setup code</label>
+          <input id="bootstrap-code" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" />
+          <p class="hint">Copy the code printed by Shellgate when it started. It expires after 15 minutes.</p>
+          <button id="setup-button" class="primary-button">Create first passkey</button>
+        </div>
+
+        <div id="login-panel" hidden>
+          <button id="login-button" class="primary-button">Sign in with passkey</button>
+          <p class="hint">Use Touch ID, Face ID, Windows Hello, or a security key.</p>
+        </div>
+        <p id="auth-error" class="error" role="alert" hidden></p>
+      </section>
+      <p class="local-note"><span class="status-dot"></span> Protected by WebAuthn · single host · no external scripts</p>
+    </main>
+
+    <main id="terminal-shell" class="terminal-shell" hidden>
+      <header class="toolbar">
+        <div class="toolbar-brand"><span class="brand-mark small" aria-hidden="true">&gt;_</span><span>Shellgate</span></div>
+        <div class="toolbar-center"><span class="status-dot"></span><span>Connected to local shell</span></div>
+        <div class="toolbar-actions">
+          <button id="add-passkey" class="toolbar-button" title="Add another passkey (requires a recent sign-in)">Add passkey</button>
+          <button id="fullscreen-button" class="toolbar-button icon-button" title="Toggle fullscreen">⛶<span class="sr-only">Toggle fullscreen</span></button>
+          <button id="logout-button" class="toolbar-button" title="Sign out">Sign out</button>
+        </div>
+      </header>
+      <section id="terminal-container" class="terminal-container" aria-label="Shell terminal"></section>
+      <div id="terminal-status" class="terminal-status" hidden></div>
+      <div class="terminal-help">Ctrl+C interrupts · Ctrl+Shift+C copies · Ctrl+Shift+V pastes · Ctrl+Shift+F fullscreen</div>
+    </main>
+  </body>
+</html>
