@@ -54,3 +54,5 @@ Non-loopback listeners require TLS. The app does not trust forwarded headers. Do
 - Passkey data is stored with owner-only file and directory permissions on Unix systems. Sessions are in memory and end when the process restarts.
 - Each browser connection receives its own shell PTY. Use `tmux` to keep work running across browser disconnects, then reattach after reconnecting.
 - Fullscreen is available from the toolbar or with Ctrl/Command+Shift+F. Ctrl/Command+Shift+C copies the current selection and Ctrl/Command+Shift+V pastes.
+- The web terminal bundles Hack Nerd Font Mono v3.5.1 for Nerd Font symbol support. Its license and upstream notices are available at `/fonts/LICENSE.md` and `/fonts/README.md`.
+- The terminal retries dropped connections automatically with backoff. If the session expires or is invalidated, Shellgate returns to the passkey login screen.

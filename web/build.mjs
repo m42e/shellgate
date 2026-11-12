@@ -9,6 +9,7 @@ const require = createRequire(import.meta.url);
 const xtermPkg = dirname(require.resolve('@xterm/xterm/package.json'));
 const fitPkg = dirname(require.resolve('@xterm/addon-fit/package.json'));
 const vendorDir = join(staticDir, 'vendor');
+const fontsDir = join(staticDir, 'fonts');
 
 await mkdir(vendorDir, { recursive: true });
 await cp(join(xtermPkg, 'lib/xterm.js'), join(vendorDir, 'xterm.js'));
@@ -16,6 +17,7 @@ await cp(join(xtermPkg, 'css/xterm.css'), join(vendorDir, 'xterm.css'));
 await cp(join(fitPkg, 'lib/addon-fit.js'), join(vendorDir, 'addon-fit.js'));
 await cp(join(xtermPkg, 'LICENSE'), join(vendorDir, 'LICENSE-xterm.txt'));
 await cp(join(fitPkg, 'LICENSE'), join(vendorDir, 'LICENSE-addon-fit.txt'));
+await cp(join(webDir, 'src/fonts'), fontsDir, { recursive: true });
 
 for (const asset of ['index.html', 'app.js', 'webauthn.js', 'style.css']) {
   const source = resolve(webDir, 'src', asset);

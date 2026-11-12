@@ -170,12 +170,20 @@ fn build_router(state: SharedState) -> Router {
         .route("/app.js", get(app_js))
         .route("/webauthn.js", get(webauthn_js))
         .route("/style.css", get(style_css))
+        .route(
+            "/fonts/HackNerdFontMono-Regular.ttf",
+            get(hack_nerd_font_regular),
+        )
+        .route("/fonts/HackNerdFontMono-Bold.ttf", get(hack_nerd_font_bold))
+        .route("/fonts/LICENSE.md", get(hack_nerd_font_license))
+        .route("/fonts/README.md", get(hack_nerd_font_readme))
         .route("/vendor/xterm.js", get(xterm_js))
         .route("/vendor/xterm.css", get(xterm_css))
         .route("/vendor/addon-fit.js", get(addon_fit_js))
         .route("/vendor/LICENSE-xterm.txt", get(xterm_license))
         .route("/vendor/LICENSE-addon-fit.txt", get(addon_fit_license))
         .route("/api/status", get(status))
+        .route("/api/session", get(session_status))
         .route("/api/setup/register/start", post(setup_register_start))
         .route("/api/setup/register/finish", post(setup_register_finish))
         .route("/api/auth/start", post(auth_start))
@@ -220,6 +228,36 @@ async fn style_css() -> Response {
     asset(
         include_bytes!(concat!(env!("OUT_DIR"), "/static/style.css")),
         "text/css; charset=utf-8",
+    )
+}
+async fn hack_nerd_font_regular() -> Response {
+    asset(
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/static/fonts/HackNerdFontMono-Regular.ttf"
+        )),
+        "font/ttf",
+    )
+}
+async fn hack_nerd_font_bold() -> Response {
+    asset(
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/static/fonts/HackNerdFontMono-Bold.ttf"
+        )),
+        "font/ttf",
+    )
+}
+async fn hack_nerd_font_license() -> Response {
+    asset(
+        include_bytes!(concat!(env!("OUT_DIR"), "/static/fonts/LICENSE.md")),
+        "text/markdown; charset=utf-8",
+    )
+}
+async fn hack_nerd_font_readme() -> Response {
+    asset(
+        include_bytes!(concat!(env!("OUT_DIR"), "/static/fonts/README.md")),
+        "text/markdown; charset=utf-8",
     )
 }
 async fn xterm_js() -> Response {
@@ -302,6 +340,17 @@ async fn status(State(state): State<SharedState>) -> Json<StatusResponse> {
         initialized,
         setup_code_expires_in_seconds: if initialized { None } else { remaining },
     })
+}
+
+async fn session_status(State(state): State<SharedState>, headers: HeaderMap) -> StatusCode {
+    if authenticated_session(&state, &headers, false)
+        .await
+        .is_some()
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
 }
 
 #[derive(Deserialize)]
@@ -795,7 +844,8 @@ async fn handle_terminal(
     });
 
     let (mut sender, mut receiver) = socket.split();
-    let mut session_check = interval(Duration::from_secs(10));
+    let mut heartbeat = interval(Duration::from_secs(15));
+    let mut last_pong = Instant::now();
     let mut should_close = false;
     while !should_close {
         tokio::select! {
@@ -851,18 +901,24 @@ async fn handle_terminal(
                         }
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Pong(_))) => last_pong = Instant::now(),
                     Some(Ok(Message::Binary(_))) => should_close = true,
                 }
             }
-            _ = session_check.tick() => {
+            _ = heartbeat.tick() => {
                 if !session_is_active(&state, &session).await {
+                    break;
+                }
+                if Instant::now().duration_since(last_pong) > Duration::from_secs(30)
+                    || sender.send(Message::Ping(Bytes::new())).await.is_err()
+                {
                     break;
                 }
             }
         }
     }
 
+    let _ = tokio::time::timeout(Duration::from_secs(1), sender.send(Message::Close(None))).await;
     pty.stop();
     drop(writer);
     let _ = tokio::time::timeout(Duration::from_secs(1), reader_task).await;
@@ -1126,5 +1182,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response_json(status).await["initialized"], false);
+    }
+
+    #[tokio::test]
+    async fn session_status_requires_an_active_session() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let persistent = PersistentState::load_or_create(&state_path).unwrap();
+        let (state, _) = AppState::new(test_config(&state_path), persistent).unwrap();
+        let app = build_router(state.clone());
+
+        let unauthenticated = app
+            .clone()
+            .oneshot(Request::get("/api/session").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let token = issue_session(&state).await;
+        let authenticated = app
+            .oneshot(
+                Request::get("/api/session")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authenticated.status(), StatusCode::NO_CONTENT);
     }
 }

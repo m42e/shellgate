@@ -11,18 +11,24 @@ const authError = document.querySelector('#auth-error');
 const terminalShell = document.querySelector('#terminal-shell');
 const terminalContainer = document.querySelector('#terminal-container');
 const terminalStatus = document.querySelector('#terminal-status');
+const RECONNECT_INITIAL_DELAY_MS = 1000;
+const RECONNECT_MAX_DELAY_MS = 30_000;
 let terminal;
 let fitAddon;
 let socket;
 let resizeObserver;
+let reconnectTimer;
+let reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
+let returningToLogin = false;
 
-async function api(path, { method = 'GET', body } = {}) {
+async function api(path, { method = 'GET', body, signal } = {}) {
   const response = await fetch(path, {
     method,
     credentials: 'same-origin',
     cache: 'no-store',
     headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -92,7 +98,7 @@ function initializeTerminal() {
     allowTransparency: false,
     convertEol: false,
     cursorBlink: true,
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+    fontFamily: '"Hack Nerd Font Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
     fontSize: 15,
     lineHeight: 1.25,
     scrollback: 5000,
@@ -146,30 +152,123 @@ function fitTerminal() {
 }
 
 function connectTerminal() {
+  if (terminalShell.hidden || returningToLogin) return;
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
+  clearReconnectTimer();
   const url = new URL('/api/terminal', location.href);
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  socket = new WebSocket(url);
-  socket.binaryType = 'arraybuffer';
-  socket.addEventListener('open', () => {
+  const connection = new WebSocket(url);
+  socket = connection;
+  connection.binaryType = 'arraybuffer';
+  connection.addEventListener('open', () => {
+    if (socket !== connection || terminalShell.hidden) {
+      connection.close();
+      return;
+    }
+    reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
     terminalStatus.hidden = true;
     fitTerminal();
     sendResize();
     terminal.focus();
     terminal.write('\r\n\x1b[90mShellgate PTY connected. Run tmux as usual; your tmux server keeps sessions alive after disconnect.\x1b[0m\r\n\r\n');
   });
-  socket.addEventListener('message', event => {
+  connection.addEventListener('message', event => {
+    if (socket !== connection) return;
     if (typeof event.data === 'string') terminal.write(event.data);
     else terminal.write(new Uint8Array(event.data));
   });
-  socket.addEventListener('close', () => {
-    terminalStatus.textContent = 'Disconnected — reconnect';
+  connection.addEventListener('close', () => {
+    if (socket !== connection) return;
+    socket = undefined;
+    void reconnectAfterDisconnect();
+  });
+  connection.addEventListener('error', () => {
+    if (socket !== connection || terminalShell.hidden) return;
+    terminalStatus.textContent = 'Connection lost — checking session…';
     terminalStatus.hidden = false;
   });
-  socket.addEventListener('error', () => {
-    terminalStatus.textContent = 'Connection error — click to reconnect';
-    terminalStatus.hidden = false;
-  });
+}
+
+function clearReconnectTimer() {
+  if (reconnectTimer !== undefined) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+  }
+}
+
+async function checkSession() {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 5000);
+  try {
+    await api('/api/session', { signal: controller.signal });
+    return true;
+  } catch (error) {
+    if (error.status === 401) {
+      await returnToLogin();
+      return false;
+    }
+    return null;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+async function reconnectAfterDisconnect() {
+  if (terminalShell.hidden || returningToLogin) return;
+  terminalStatus.textContent = 'Connection lost — checking session…';
+  terminalStatus.hidden = false;
+  const sessionActive = await checkSession();
+  if (sessionActive === false || terminalShell.hidden) return;
+  scheduleReconnect();
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer !== undefined || terminalShell.hidden || returningToLogin) return;
+  const delay = reconnectDelayMs;
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_DELAY_MS);
+  terminalStatus.textContent = `Disconnected — retrying in ${Math.ceil(delay / 1000)}s (click to retry now)`;
+  terminalStatus.hidden = false;
+  reconnectTimer = window.setTimeout(async () => {
+    reconnectTimer = undefined;
+    if (terminalShell.hidden || returningToLogin) return;
+    const sessionActive = await checkSession();
+    if (sessionActive === false || terminalShell.hidden) return;
+    connectTerminal();
+  }, delay);
+}
+
+async function retryTerminalNow() {
+  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+    terminalStatus.hidden = true;
+    return;
+  }
+  clearReconnectTimer();
+  const sessionActive = await checkSession();
+  if (sessionActive === false || terminalShell.hidden) return;
+  reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
+  terminalStatus.hidden = true;
+  connectTerminal();
+}
+
+async function returnToLogin() {
+  if (returningToLogin) return;
+  returningToLogin = true;
+  clearReconnectTimer();
+  terminalShell.hidden = true;
+  authView.hidden = false;
+  const expiredSocket = socket;
+  socket = undefined;
+  expiredSocket?.close(1000, 'Session expired');
+  terminal?.reset();
+  try {
+    await api('/api/logout', { method: 'POST', body: {} });
+  } catch {
+    // The session is already invalid; keep the login view available if logout cannot reach the server.
+  }
+  authError.textContent = 'Your session expired. Sign in again.';
+  authError.hidden = false;
+  await refreshAuthView();
+  returningToLogin = false;
 }
 
 function send(value) {
@@ -183,6 +282,12 @@ function sendResize() {
 async function openTerminal() {
   authView.hidden = true;
   terminalShell.hidden = false;
+  if (document.fonts?.load) {
+    await Promise.all([
+      document.fonts.load('15px "Hack Nerd Font Mono"'),
+      document.fonts.load('bold 15px "Hack Nerd Font Mono"'),
+    ]).catch(() => {});
+  }
   initializeTerminal();
   fitTerminal();
   connectTerminal();
@@ -235,25 +340,33 @@ document.querySelector('#add-passkey').addEventListener('click', async () => {
 
 document.querySelector('#fullscreen-button').addEventListener('click', toggleFullscreen);
 document.querySelector('#terminal-status').addEventListener('click', () => {
-  terminalStatus.hidden = true;
-  connectTerminal();
+  void retryTerminalNow();
 });
 document.querySelector('#logout-button').addEventListener('click', async () => {
+  clearReconnectTimer();
+  terminalShell.hidden = true;
+  authView.hidden = false;
+  const loggedOutSocket = socket;
+  socket = undefined;
+  loggedOutSocket?.close();
+  terminal?.reset();
   try {
     await api('/api/logout', { method: 'POST', body: {} });
+  } catch (error) {
+    showError(error);
   } finally {
-    socket?.close();
-    socket = undefined;
-    terminalShell.hidden = true;
-    authView.hidden = false;
     await refreshAuthView();
   }
 });
 
 document.addEventListener('fullscreenchange', () => requestAnimationFrame(fitTerminal));
 window.addEventListener('beforeunload', () => {
+  clearReconnectTimer();
   resizeObserver?.disconnect();
-  socket?.close();
+  terminalShell.hidden = true;
+  const pageSocket = socket;
+  socket = undefined;
+  pageSocket?.close();
 });
 
 if (!window.isSecureContext) {

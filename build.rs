@@ -10,6 +10,10 @@ const ASSETS: &[&str] = &[
     "vendor/addon-fit.js",
     "vendor/LICENSE-xterm.txt",
     "vendor/LICENSE-addon-fit.txt",
+    "fonts/HackNerdFontMono-Regular.ttf",
+    "fonts/HackNerdFontMono-Bold.ttf",
+    "fonts/LICENSE.md",
+    "fonts/README.md",
 ];
 
 fn main() {
@@ -17,6 +21,7 @@ fn main() {
     let source = Path::new("web/static");
     let output = Path::new(&env::var_os("OUT_DIR").expect("OUT_DIR missing")).join("static");
     fs::create_dir_all(output.join("vendor")).expect("create embedded asset directory");
+    fs::create_dir_all(output.join("fonts")).expect("create embedded font directory");
 
     for asset in ASSETS {
         let from = source.join(asset);
