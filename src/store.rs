@@ -35,11 +35,16 @@ impl PersistentState {
 }
 
 pub fn store(path: &Path, state: &PersistentState) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "state file must have a parent directory".to_owned())?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => Path::new("."),
+        None => return Err("state file must have a parent directory".to_owned()),
+    };
+    let created_parent = !parent.exists();
     fs::create_dir_all(parent).map_err(|e| format!("create state directory: {e}"))?;
-    restrict_directory(parent)?;
+    if created_parent {
+        restrict_directory(parent)?;
+    }
 
     let temp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
     let result = (|| {
@@ -117,11 +122,30 @@ mod tests {
     fn state_file_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
-        let path = dir.path().join("state.json");
+        let nested_dir = dir.path().join("nested");
+        let path = nested_dir.join("state.json");
         PersistentState::load_or_create(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_parent_directory_permissions_are_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("state.json");
+        PersistentState::load_or_create(&path).unwrap();
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o755
         );
     }
 
