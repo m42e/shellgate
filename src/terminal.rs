@@ -37,7 +37,7 @@ pub fn spawn_shell() -> io::Result<PtyProcess> {
     #[cfg(unix)]
     if let Some(openers) = &browser_openers {
         command.env("PATH", openers.path());
-        command.env("BROWSER", "shellgate-open");
+        command.env("BROWSER", openers.browser_command());
         command.env("SHELLGATE_OPEN_FALLBACK_PATH", openers.fallback_path());
         command.env("SHELLGATE_OPEN_SOCKET", openers.socket_path());
     }

@@ -26,6 +26,8 @@ pub struct BrowserOpeners {
     path: OsString,
     fallback_path: OsString,
     #[cfg(unix)]
+    browser_command: OsString,
+    #[cfg(unix)]
     socket_path: PathBuf,
     #[cfg(unix)]
     requests: Option<tokio::sync::mpsc::Receiver<String>>,
@@ -46,6 +48,21 @@ impl BrowserOpeners {
             };
 
             let executable = env::current_exe()?;
+            // Keep BROWSER usable when a login profile replaces PATH or a tmux
+            // pane keeps an older PATH after its opener directory is removed.
+            // The webbrowser crate splits BROWSER on whitespace and colons and
+            // expands percent codes, so only use paths that survive that parsing.
+            let browser_command = executable
+                .to_str()
+                .filter(|path| {
+                    !path
+                        .chars()
+                        .any(|character| {
+                            character.is_whitespace() || matches!(character, ':' | '%')
+                        })
+                })
+                .map(|path| OsString::from(format!("{path} --open-url")))
+                .unwrap_or_else(|| OsString::from("shellgate-open"));
             let directory =
                 env::temp_dir().join(format!("shellgate-openers-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&directory)?;
@@ -79,6 +96,7 @@ impl BrowserOpeners {
                     directory,
                     path,
                     fallback_path,
+                    browser_command,
                     socket_path,
                     requests: Some(requests),
                 }),
@@ -104,6 +122,11 @@ impl BrowserOpeners {
 
     pub fn fallback_path(&self) -> &OsStr {
         &self.fallback_path
+    }
+
+    #[cfg(unix)]
+    pub fn browser_command(&self) -> &OsStr {
+        &self.browser_command
     }
 
     #[cfg(unix)]
