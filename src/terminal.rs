@@ -1,8 +1,15 @@
-use std::io::{self, Read, Write};
+use std::{
+    io::{self, Read, Write},
+    thread,
+    time::{Duration, Instant},
+};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::opener::BrowserOpeners;
+
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(250);
+const GRACEFUL_STOP_POLL: Duration = Duration::from_millis(10);
 
 pub struct PtyProcess {
     pub master: Box<dyn MasterPty + Send>,
@@ -15,6 +22,25 @@ pub struct PtyProcess {
 
 impl PtyProcess {
     pub fn stop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.child.process_id() {
+            let _ = std::process::Command::new("kill")
+                .args(["-s", "HUP", "--", &format!("-{pid}"), &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+            while Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(GRACEFUL_STOP_POLL);
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -124,5 +150,25 @@ mod tests {
     fn login_shell_is_an_absolute_executable_path_on_unix() {
         #[cfg(unix)]
         assert!(super::login_shell().starts_with('/'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_sends_sighup_before_forcing_kill() {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.arg("-c");
+        command.arg("trap 'printf HUP_OK; exit 0' HUP; printf READY; while :; do sleep 1; done");
+        let mut child = spawn(command).unwrap();
+        let mut ready = [0u8; 5];
+        child.reader.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"READY");
+
+        child.stop();
+        let mut rest = String::new();
+        child.reader.read_to_string(&mut rest).unwrap();
+        assert!(
+            rest.contains("HUP_OK"),
+            "expected SIGHUP handler output, got: {rest:?}"
+        );
     }
 }

@@ -810,7 +810,7 @@ async fn terminal_socket(
     let session = authenticated_session(&state, &headers, false)
         .await
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let mut pty = terminal::spawn_shell().map_err(|error| {
+    let pty = terminal::spawn_shell().map_err(|error| {
         tracing::error!(%error, "could not start shell PTY");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
@@ -818,7 +818,7 @@ async fn terminal_socket(
         .max_message_size(256 * 1024)
         .max_frame_size(256 * 1024)
         .on_upgrade(move |socket| async move {
-            handle_terminal(socket, state, session, &mut pty).await;
+            handle_terminal(socket, state, session, pty).await;
         })
         .into_response())
 }
@@ -827,7 +827,7 @@ async fn handle_terminal(
     socket: WebSocket,
     state: SharedState,
     session: [u8; 32],
-    pty: &mut terminal::PtyProcess,
+    mut pty: terminal::PtyProcess,
 ) {
     let mut browser_requests = pty.browser_requests.take();
     let reader = std::mem::replace(&mut pty.reader, Box::new(io::empty()));
@@ -940,8 +940,8 @@ async fn handle_terminal(
 
     let _ = tokio::time::timeout(Duration::from_secs(1), sender.send(Message::Close(None))).await;
     drop(input_tx);
-    pty.stop();
     let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
+    let _ = tokio::task::spawn_blocking(move || pty.stop()).await;
     let _ = tokio::time::timeout(Duration::from_secs(1), reader_task).await;
 }
 
