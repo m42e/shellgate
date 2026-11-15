@@ -203,10 +203,22 @@ fn build_router(state: SharedState) -> Router {
 }
 
 fn asset(bytes: &'static [u8], content_type: &'static str) -> Response {
+    asset_with_cache(bytes, content_type, "no-store")
+}
+
+fn cached_asset(bytes: &'static [u8], content_type: &'static str) -> Response {
+    asset_with_cache(bytes, content_type, "public, max-age=86400")
+}
+
+fn asset_with_cache(
+    bytes: &'static [u8],
+    content_type: &'static str,
+    cache_control: &'static str,
+) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CACHE_CONTROL, cache_control)
         .body(Body::from(bytes))
         .expect("static response headers are valid")
 }
@@ -236,7 +248,7 @@ async fn style_css() -> Response {
     )
 }
 async fn hack_nerd_font_regular() -> Response {
-    asset(
+    cached_asset(
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/static/fonts/HackNerdFontMono-Regular.ttf"
@@ -245,7 +257,7 @@ async fn hack_nerd_font_regular() -> Response {
     )
 }
 async fn hack_nerd_font_bold() -> Response {
-    asset(
+    cached_asset(
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/static/fonts/HackNerdFontMono-Bold.ttf"
@@ -1209,6 +1221,20 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&license.into_body().collect().await.unwrap().to_bytes())
                 .contains("Permission is hereby granted")
+        );
+        let font = app
+            .clone()
+            .oneshot(
+                Request::get("/fonts/HackNerdFontMono-Regular.ttf")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(font.status(), StatusCode::OK);
+        assert_eq!(
+            font.headers()[header::CACHE_CONTROL],
+            "public, max-age=86400"
         );
         let status = app
             .oneshot(Request::get("/api/status").body(Body::empty()).unwrap())
