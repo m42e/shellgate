@@ -6,7 +6,7 @@ mod terminal;
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
-    sync::{Arc, Mutex as StdMutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -832,7 +832,15 @@ async fn handle_terminal(
     let mut browser_requests = pty.browser_requests.take();
     let reader = std::mem::replace(&mut pty.reader, Box::new(io::empty()));
     let writer = std::mem::replace(&mut pty.writer, Box::new(io::sink()));
-    let writer = Arc::new(StdMutex::new(writer));
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
+    let writer_task = tokio::task::spawn_blocking(move || {
+        let mut writer = writer;
+        while let Some(bytes) = input_rx.blocking_recv() {
+            if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                break;
+            }
+        }
+    });
     let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(64);
     let reader_task = tokio::task::spawn_blocking(move || {
         let mut reader = reader;
@@ -876,24 +884,21 @@ async fn handle_terminal(
                     None => break,
                 }
             }
-            incoming = receiver.next() => {
+            incoming = async {
+                let permit = input_tx.reserve().await.ok();
+                receiver.next().await.map(|message| (permit, message))
+            } => {
                 match incoming {
-                    Some(Ok(Message::Text(text))) => {
+                    Some((permit, Ok(Message::Text(text)))) => {
                         let Ok(control) = serde_json::from_str::<TerminalControl>(text.as_str()) else {
                             should_close = true;
                             continue;
                         };
                         match control {
                             TerminalControl::Input { data } if data.len() <= 64 * 1024 => {
-                                let writer = writer.clone();
-                                let write = tokio::task::spawn_blocking(move || {
-                                    if let Ok(mut writer) = writer.lock() {
-                                        writer.write_all(data.as_bytes())
-                                    } else {
-                                        Err(io::Error::other("terminal writer lock poisoned"))
-                                    }
-                                }).await;
-                                if !matches!(write, Ok(Ok(()))) {
+                                if let Some(permit) = permit {
+                                    permit.send(data.into_bytes());
+                                } else {
                                     should_close = true;
                                 }
                             }
@@ -912,14 +917,14 @@ async fn handle_terminal(
                             _ => should_close = true,
                         }
                     }
-                    Some(Ok(Message::Ping(payload))) => {
+                    Some((_, Ok(Message::Ping(payload)))) => {
                         if sender.send(Message::Pong(payload)).await.is_err() {
                             break;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(Message::Pong(_))) => last_pong = Instant::now(),
-                    Some(Ok(Message::Binary(_))) => should_close = true,
+                    Some((_, Ok(Message::Close(_)))) | None | Some((_, Err(_))) => break,
+                    Some((_, Ok(Message::Pong(_)))) => last_pong = Instant::now(),
+                    Some((_, Ok(Message::Binary(_)))) => should_close = true,
                 }
             }
             _ = heartbeat.tick() => {
@@ -936,8 +941,9 @@ async fn handle_terminal(
     }
 
     let _ = tokio::time::timeout(Duration::from_secs(1), sender.send(Message::Close(None))).await;
+    drop(input_tx);
     pty.stop();
-    drop(writer);
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(1), reader_task).await;
 }
 
