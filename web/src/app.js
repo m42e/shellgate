@@ -48,9 +48,18 @@ function showError(error, node = authError) {
   node.hidden = false;
 }
 
-async function refreshAuthView() {
+async function refreshAuthView({ resumeSession = false } = {}) {
   try {
     const status = await api('/api/status');
+    if (resumeSession && status.initialized) {
+      try {
+        await api('/api/session');
+        await openTerminal();
+        return;
+      } catch {
+        // No active session; fall through to the passkey login panel.
+      }
+    }
     setupPanel.hidden = status.initialized;
     loginPanel.hidden = !status.initialized;
     if (!status.initialized && status.setupCodeExpiresInSeconds === 0) {
@@ -442,5 +451,5 @@ if (!window.isSecureContext) {
 } else if (!window.PublicKeyCredential) {
   showError(new Error('This browser does not support passkeys.'));
 } else {
-  await refreshAuthView();
+  await refreshAuthView({ resumeSession: true });
 }
