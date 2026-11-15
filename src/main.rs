@@ -859,6 +859,7 @@ async fn handle_terminal(
 
     let (mut sender, mut receiver) = socket.split();
     let mut heartbeat = interval(Duration::from_secs(15));
+    heartbeat.reset();
     let mut last_pong = Instant::now();
     let mut should_close = false;
     while !should_close {
@@ -885,6 +886,7 @@ async fn handle_terminal(
             } => {
                 match incoming {
                     Some((permit, Ok(Message::Text(text)))) => {
+                        last_pong = Instant::now();
                         let Ok(control) = serde_json::from_str::<TerminalControl>(text.as_str()) else {
                             should_close = true;
                             continue;
@@ -913,6 +915,7 @@ async fn handle_terminal(
                         }
                     }
                     Some((_, Ok(Message::Ping(payload)))) => {
+                        last_pong = Instant::now();
                         if sender.send(Message::Pong(payload)).await.is_err() {
                             break;
                         }
