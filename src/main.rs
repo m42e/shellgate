@@ -1,4 +1,5 @@
 mod config;
+mod opener;
 mod store;
 mod terminal;
 
@@ -125,6 +126,10 @@ impl AppState {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(code) = opener::dispatch() {
+        std::process::exit(code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -824,6 +829,7 @@ async fn handle_terminal(
     session: [u8; 32],
     pty: &mut terminal::PtyProcess,
 ) {
+    let mut browser_requests = pty.browser_requests.take();
     let reader = std::mem::replace(&mut pty.reader, Box::new(io::empty()));
     let writer = std::mem::replace(&mut pty.writer, Box::new(io::sink()));
     let writer = Arc::new(StdMutex::new(writer));
@@ -849,6 +855,17 @@ async fn handle_terminal(
     let mut should_close = false;
     while !should_close {
         tokio::select! {
+            request = next_browser_request(&mut browser_requests) => {
+                match request {
+                    Some(url) => {
+                        let control = json!({"type": "open-url", "url": url}).to_string();
+                        if sender.send(Message::Text(control.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
             output = output_rx.recv() => {
                 match output {
                     Some(bytes) => {
@@ -922,6 +939,15 @@ async fn handle_terminal(
     pty.stop();
     drop(writer);
     let _ = tokio::time::timeout(Duration::from_secs(1), reader_task).await;
+}
+
+async fn next_browser_request(
+    requests: &mut Option<tokio::sync::mpsc::Receiver<String>>,
+) -> Option<String> {
+    match requests {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(test)]

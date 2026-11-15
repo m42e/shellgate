@@ -11,6 +11,7 @@ const authError = document.querySelector('#auth-error');
 const terminalShell = document.querySelector('#terminal-shell');
 const terminalContainer = document.querySelector('#terminal-container');
 const terminalStatus = document.querySelector('#terminal-status');
+const browserOpenNotice = document.querySelector('#browser-open-notice');
 const RECONNECT_INITIAL_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30_000;
 let terminal;
@@ -18,6 +19,7 @@ let fitAddon;
 let socket;
 let resizeObserver;
 let reconnectTimer;
+let browserOpenNoticeTimer;
 let reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
 let returningToLogin = false;
 
@@ -95,6 +97,7 @@ async function signIn() {
 function initializeTerminal() {
   if (terminal) return;
   terminal = new window.Terminal({
+    allowProposedApi: true,
     allowTransparency: false,
     convertEol: false,
     cursorBlink: true,
@@ -117,6 +120,7 @@ function initializeTerminal() {
   fitAddon = new window.FitAddon.FitAddon();
   terminal.loadAddon(fitAddon);
   terminal.open(terminalContainer);
+  terminal.parser.registerOscHandler(777, handleBrowserOpen);
   terminal.attachCustomKeyEventHandler(event => {
     if (event.type !== 'keydown') return true;
     const modifier = event.ctrlKey || event.metaKey;
@@ -140,6 +144,63 @@ function initializeTerminal() {
   window.addEventListener('resize', fitTerminal);
   terminal.onData(data => send({ type: 'input', data }));
   terminal.onResize(({ cols, rows }) => send({ type: 'resize', cols, rows }));
+}
+
+function handleBrowserOpen(payload) {
+  const separator = payload.indexOf(';');
+  if (separator < 0 || payload.slice(0, separator) !== 'open-url') return false;
+
+  let destination;
+  try {
+    destination = new URL(payload.slice(separator + 1));
+  } catch {
+    return true;
+  }
+  if (!['http:', 'https:'].includes(destination.protocol) || !destination.hostname) return true;
+
+  openBrowserTab(destination.href);
+  return true;
+}
+
+function openBrowserTab(url) {
+  let destination;
+  try {
+    destination = new URL(url);
+  } catch {
+    return;
+  }
+  if (!['http:', 'https:'].includes(destination.protocol) || !destination.hostname) return;
+
+  try {
+    const tab = window.open('about:blank', '_blank');
+    if (tab) {
+      tab.opener = null;
+      tab.location.replace(destination.href);
+      browserOpenNotice.hidden = true;
+      return;
+    }
+  } catch {
+    // Show a link below if the browser rejects the new tab.
+  }
+
+  showBrowserOpenLink(destination.href);
+}
+
+function showBrowserOpenLink(url) {
+  window.clearTimeout(browserOpenNoticeTimer);
+  const link = document.createElement('a');
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.textContent = 'Open in a new tab';
+  browserOpenNotice.replaceChildren(
+    document.createTextNode('The browser blocked a new tab. '),
+    link,
+  );
+  browserOpenNotice.hidden = false;
+  browserOpenNoticeTimer = window.setTimeout(() => {
+    browserOpenNotice.hidden = true;
+  }, 15_000);
 }
 
 function fitTerminal() {
@@ -174,8 +235,15 @@ function connectTerminal() {
   });
   connection.addEventListener('message', event => {
     if (socket !== connection) return;
-    if (typeof event.data === 'string') terminal.write(event.data);
-    else terminal.write(new Uint8Array(event.data));
+    if (typeof event.data === 'string') {
+      let control;
+      try { control = JSON.parse(event.data); } catch {}
+      if (control?.type === 'open-url') {
+        openBrowserTab(control.url);
+        return;
+      }
+      terminal.write(event.data);
+    } else terminal.write(new Uint8Array(event.data));
   });
   connection.addEventListener('close', () => {
     if (socket !== connection) return;

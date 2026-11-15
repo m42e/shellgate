@@ -2,11 +2,15 @@ use std::io::{self, Read, Write};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use crate::opener::BrowserOpeners;
+
 pub struct PtyProcess {
     pub master: Box<dyn MasterPty + Send>,
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
+    pub browser_requests: Option<tokio::sync::mpsc::Receiver<String>>,
     child: Box<dyn Child + Send + Sync>,
+    _browser_openers: Option<BrowserOpeners>,
 }
 
 impl PtyProcess {
@@ -22,7 +26,29 @@ pub fn spawn_shell() -> io::Result<PtyProcess> {
     command.arg("-l");
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
-    spawn(command)
+
+    let mut browser_openers = match BrowserOpeners::install() {
+        Ok(openers) => Some(openers),
+        Err(error) => {
+            tracing::warn!(%error, "could not install Shellgate browser openers");
+            None
+        }
+    };
+    #[cfg(unix)]
+    if let Some(openers) = &browser_openers {
+        command.env("PATH", openers.path());
+        command.env("BROWSER", "shellgate-open");
+        command.env("SHELLGATE_OPEN_FALLBACK_PATH", openers.fallback_path());
+        command.env("SHELLGATE_OPEN_SOCKET", openers.socket_path());
+    }
+
+    let mut process = spawn(command)?;
+    #[cfg(unix)]
+    if let Some(openers) = &mut browser_openers {
+        process.browser_requests = openers.take_requests();
+    }
+    process._browser_openers = browser_openers;
+    Ok(process)
 }
 
 fn login_shell() -> String {
@@ -65,7 +91,9 @@ fn spawn(command: CommandBuilder) -> io::Result<PtyProcess> {
         master,
         reader,
         writer,
+        browser_requests: None,
         child,
+        _browser_openers: None,
     })
 }
 

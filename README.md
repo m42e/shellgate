@@ -53,6 +53,7 @@ Non-loopback listeners require TLS. The app does not trust forwarded headers. Do
 - Authentication challenges are short-lived and single-use. Session cookies are HttpOnly, SameSite=Strict, and Secure when HTTPS is configured.
 - Passkey data is stored with owner-only file and directory permissions on Unix systems. Sessions are in memory and end when the process restarts.
 - Each browser connection receives its own shell PTY. Use `tmux` to keep work running across browser disconnects, then reattach after reconnecting.
+- On Unix, browser requests from the shell use the browser tab running Shellgate: `BROWSER`, `shellgate-open`, `xdg-open`, `gio open`, `sensible-browser`, and `open` route HTTP(S) URLs to a new tab. Shellgate adds temporary opener links at the front of the PTY's `PATH` and a private local socket for each terminal; non-URL requests fall through to the system opener. If the browser blocks a new tab, Shellgate shows a link to open it manually.
 - Fullscreen is available from the toolbar or with Ctrl/Command+Shift+F. Ctrl/Command+Shift+C copies the current selection and Ctrl/Command+Shift+V pastes.
 - The web terminal bundles Hack Nerd Font Mono v3.5.1 for Nerd Font symbol support. Its license and upstream notices are available at `/fonts/LICENSE.md` and `/fonts/README.md`.
 - The terminal retries dropped connections automatically with backoff. If the session expires or is invalidated, Shellgate returns to the passkey login screen.
