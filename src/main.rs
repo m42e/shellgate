@@ -864,14 +864,9 @@ async fn handle_terminal(
     while !should_close {
         tokio::select! {
             request = next_browser_request(&mut browser_requests) => {
-                match request {
-                    Some(url) => {
-                        let control = json!({"type": "open-url", "url": url}).to_string();
-                        if sender.send(Message::Text(control.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
+                let control = json!({"type": "open-url", "url": request}).to_string();
+                if sender.send(Message::Text(control.into())).await.is_err() {
+                    break;
                 }
             }
             output = output_rx.recv() => {
@@ -949,11 +944,14 @@ async fn handle_terminal(
 
 async fn next_browser_request(
     requests: &mut Option<tokio::sync::mpsc::Receiver<String>>,
-) -> Option<String> {
-    match requests {
-        Some(receiver) => receiver.recv().await,
-        None => std::future::pending().await,
+) -> String {
+    if let Some(receiver) = requests {
+        if let Some(url) = receiver.recv().await {
+            return url;
+        }
+        *requests = None;
     }
+    std::future::pending().await
 }
 
 #[cfg(test)]

@@ -276,6 +276,9 @@ fn write_to_tmux_client(url: &str) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
+const SOCKET_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(unix)]
 fn serve_open_requests(
     listener: std::os::unix::net::UnixListener,
     requests: tokio::sync::mpsc::Sender<String>,
@@ -283,6 +286,10 @@ fn serve_open_requests(
     while !requests.is_closed() {
         match listener.accept() {
             Ok((socket, _)) => {
+                if requests.is_closed() {
+                    break;
+                }
+                let _ = socket.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
                 let mut buffer = Vec::new();
                 let result = socket
                     .take((MAX_URL_LENGTH + 1) as u64)
@@ -336,4 +343,29 @@ fn delegate_to_system_opener(program: &str, args: &[OsString]) -> io::Result<i32
 fn report_error(error: io::Error) -> i32 {
     eprintln!("shellgate browser opener: {error}");
     1
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn stalled_socket_client_does_not_block_subsequent_open_requests() {
+        let mut openers = BrowserOpeners::install().unwrap();
+        let socket_path = PathBuf::from(openers.socket_path());
+        let mut requests = openers.take_requests().unwrap();
+
+        let _stalled = UnixStream::connect(&socket_path).unwrap();
+        let mut valid = UnixStream::connect(&socket_path).unwrap();
+        valid.write_all(b"https://example.com/docs").unwrap();
+        drop(valid);
+
+        let received = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .expect("opener should recover after read timeout")
+            .expect("opener should forward valid URL");
+        assert_eq!(received, "https://example.com/docs");
+    }
 }
