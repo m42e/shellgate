@@ -57,3 +57,5 @@ Non-loopback listeners require TLS. The app does not trust forwarded headers. Do
 - Fullscreen is available from the toolbar or with Ctrl/Command+Shift+F. Ctrl/Command+Shift+C copies the current selection and Ctrl/Command+Shift+V pastes.
 - The web terminal bundles Hack Nerd Font Mono v3.5.1 for Nerd Font symbol support. Its license and upstream notices are available at `/fonts/LICENSE.md` and `/fonts/README.md`.
 - The terminal retries dropped connections automatically with backoff. If the session expires or is invalidated, Shellgate returns to the passkey login screen.
+
+Drop files onto the terminal to upload them to private temporary folders on the Shellgate host and paste their quoted paths (without submitting a command). Multiple files are supported, up to 50 MiB each. Uploaded files remain available until Shellgate exits normally; abrupt termination may leave temporary folders behind.

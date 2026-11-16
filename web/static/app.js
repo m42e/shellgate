@@ -155,6 +155,64 @@ function initializeTerminal() {
   terminal.onResize(({ cols, rows }) => send({ type: 'resize', cols, rows }));
 }
 
+let uploading = false;
+const uploadStatus = document.querySelector('#upload-status');
+
+// Prevent the browser from navigating to dropped files, including outside the terminal.
+window.addEventListener('dragover', event => {
+  if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+});
+window.addEventListener('drop', event => {
+  if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+});
+terminalShell.addEventListener('dragover', event => {
+  if (!event.dataTransfer?.types.includes('Files')) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = uploading ? 'none' : 'copy';
+});
+terminalShell.addEventListener('drop', async event => {
+  const files = Array.from(event.dataTransfer?.files || []);
+  if (!files.length) return;
+  event.preventDefault();
+  if (uploading) return;
+  const connection = socket;
+  uploadStatus.hidden = false;
+  if (connection?.readyState !== WebSocket.OPEN) {
+    uploadStatus.textContent = 'Connect the terminal before uploading files.';
+    return;
+  }
+  uploading = true;
+  try {
+    if (files.some(file => file.size > 50 * 1024 * 1024)) {
+      throw new Error('Files must be 50 MiB or smaller.');
+    }
+    const paths = [];
+    for (const [index, file] of files.entries()) {
+      uploadStatus.textContent = `Uploading ${index + 1}/${files.length}: ${file.name}…`;
+      const response = await fetch(`/api/upload?name=${encodeURIComponent(file.name)}`, {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        if (response.status === 401) await returnToLogin();
+        throw new Error(data.error || 'Upload failed.');
+      }
+      paths.push(data.path);
+    }
+    if (socket !== connection || connection.readyState !== WebSocket.OPEN || terminalShell.hidden) {
+      throw new Error(`Files uploaded, but the terminal disconnected. Paths: ${paths.join(' ')}`);
+    }
+    terminal.paste(paths.map(path => "'" + path.replaceAll("'", "'\\''") + "'").join(' ') + ' ');
+    terminal.focus();
+    uploadStatus.textContent = `Uploaded ${files.length} file(s). Paths pasted into the terminal.`;
+  } catch (error) {
+    uploadStatus.textContent = error.message || 'Upload failed.';
+  } finally {
+    uploading = false;
+  }
+});
+
 function handleBrowserOpen(payload) {
   const separator = payload.indexOf(';');
   if (separator < 0 || payload.slice(0, separator) !== 'open-url') return false;

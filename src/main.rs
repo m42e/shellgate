@@ -14,7 +14,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{
-        State, WebSocketUpgrade,
+        Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -40,6 +40,8 @@ use crate::{
     store::{PersistentState, store},
 };
 
+const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+
 const SESSION_COOKIE: &str = "shellgate_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const FRESH_AUTH_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -51,6 +53,7 @@ const MAX_PENDING_CHALLENGES: usize = 32;
 type SharedState = Arc<AppState>;
 
 struct AppState {
+    uploads: Mutex<Vec<tempfile::TempDir>>,
     config: Config,
     webauthn: Webauthn,
     persistent: Mutex<PersistentState>,
@@ -111,6 +114,7 @@ impl AppState {
 
         Ok((
             Arc::new(Self {
+                uploads: Mutex::new(Vec::new()),
                 config,
                 webauthn,
                 persistent: Mutex::new(persistent),
@@ -197,6 +201,7 @@ fn build_router(state: SharedState) -> Router {
         .route("/api/passkeys/register/finish", post(extra_register_finish))
         .route("/api/logout", post(logout))
         .route("/api/terminal", get(terminal_socket))
+        .route("/api/upload", post(upload_file))
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
@@ -671,6 +676,64 @@ async fn auth_finish(
     drop(persistent);
     let token = issue_session(&state).await;
     cookie_json(&state, json!({ "ok": true }), &token)
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    name: String,
+}
+
+async fn upload_file(
+    State(state): State<SharedState>,
+    Query(query): Query<UploadQuery>,
+    request: Request,
+) -> Response {
+    if !origin_is_valid(&state, request.headers()) {
+        return api_error(StatusCode::FORBIDDEN, "origin_rejected");
+    }
+    if authenticated_session(&state, request.headers(), false)
+        .await
+        .is_none()
+    {
+        return api_error(StatusCode::UNAUTHORIZED, "session_expired");
+    }
+    // Accept only a single filename; never interpret client input as a path.
+    if query.name.is_empty()
+        || query.name == "."
+        || query.name == ".."
+        || query
+            .name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control())
+        || query.name.len() > 255
+    {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_filename");
+    }
+    let bytes = match axum::body::to_bytes(request.into_body(), MAX_UPLOAD_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "upload_failed_or_exceeds_50_MiB",
+            );
+        }
+    };
+    let result = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let directory = tempfile::Builder::new()
+            .prefix("shellgate-upload-")
+            .tempdir()?;
+        let path = directory.path().join(query.name);
+        std::fs::write(&path, bytes)?;
+        Ok((directory, path))
+    })
+    .await;
+    match result {
+        Ok(Ok((directory, path))) => {
+            state.uploads.lock().await.push(directory);
+            Json(json!({ "path": path })).into_response()
+        }
+        _ => api_error(StatusCode::INTERNAL_SERVER_ERROR, "upload_write_failed"),
+    }
 }
 
 async fn logout(State(state): State<SharedState>, headers: HeaderMap) -> Response {
@@ -1241,6 +1304,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response_json(status).await["initialized"], false);
+    }
+
+    #[tokio::test]
+    async fn uploads_require_auth_and_origin_and_preserve_files_until_shutdown() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let persistent = PersistentState::load_or_create(&state_path).unwrap();
+        let (state, _) = AppState::new(test_config(&state_path), persistent).unwrap();
+        let app = build_router(state.clone());
+        let token = issue_session(&state).await;
+        let request = |name: &str, origin: &str, authenticated: bool, data: Vec<u8>| {
+            let mut builder =
+                Request::post(format!("/api/upload?name={name}")).header(header::ORIGIN, origin);
+            if authenticated {
+                builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE}={token}"));
+            }
+            builder.body(Body::from(data)).unwrap()
+        };
+        for (origin, auth, expected) in [
+            ("http://localhost:4173", false, StatusCode::UNAUTHORIZED),
+            ("https://other.example", true, StatusCode::FORBIDDEN),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request("test.txt", origin, auth, vec![1]))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        for name in ["..", "..%2Fescape", "..%5Cescape", "bad%0Aname"] {
+            let response = app
+                .clone()
+                .oneshot(request(name, "http://localhost:4173", true, vec![]))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let response = app
+            .clone()
+            .oneshot(request(
+                "large",
+                "http://localhost:4173",
+                true,
+                vec![0; MAX_UPLOAD_BYTES + 1],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            // Exceeds the default JSON body limit; binary content stays intact.
+            let content = vec![0xa5; 300 * 1024];
+            let response = app
+                .clone()
+                .oneshot(request(
+                    "test%20file.txt",
+                    "http://localhost:4173",
+                    true,
+                    content.clone(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let data = response_json(response).await;
+            let path = std::path::PathBuf::from(data["path"].as_str().unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), content);
+            assert_eq!(path.file_name().unwrap(), "test file.txt");
+            paths.push(path);
+        }
+        assert_ne!(paths[0], paths[1]);
+        drop(app);
+        drop(state);
+        assert!(paths.iter().all(|path| !path.exists()));
     }
 
     #[tokio::test]
