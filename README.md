@@ -38,7 +38,66 @@ For remote access, terminate HTTPS at a trusted reverse proxy and keep the Hub b
   --origin https://terminal.example.com
 ```
 
-Configure the proxy to forward HTTP and WebSocket traffic to `127.0.0.1:4173`, and set `--origin` to the exact public origin. Alternatively, Shellgate can serve TLS itself:
+Configure the proxy to forward HTTP and WebSocket traffic to `127.0.0.1:4173`, and set `--origin` to the exact public origin.
+
+### Nginx
+
+Define the `map` in the `http` context, then add the `server` block to the HTTPS virtual host. TLS certificate directives are omitted here:
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name terminal.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:4173;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+}
+```
+
+### Apache
+
+For Apache 2.4.47 or newer, enable `mod_proxy` and `mod_proxy_http`, then put these directives inside the HTTPS virtual host. The `upgrade=websocket` parameter is required so Apache forwards WebSocket upgrades to Shellgate along with regular HTTP traffic:
+
+```apache
+ProxyPass        / http://127.0.0.1:4173/ upgrade=websocket
+ProxyPassReverse / http://127.0.0.1:4173/
+ProxyTimeout 3600
+```
+
+On Debian or Ubuntu, enable the modules and reload Apache after checking the configuration:
+
+```sh
+sudo a2enmod proxy proxy_http
+sudo apachectl configtest
+sudo systemctl reload apache2
+```
+
+Both examples proxy the full site, including the agent join and tunnel endpoints and browser terminal connections. To check the WebSocket upgrade through the public proxy, send a handshake to `/api/agent/join`; it should return `101 Switching Protocols`:
+
+```sh
+curl --http1.1 -i --max-time 5 \
+  -H 'Connection: Upgrade' \
+  -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Version: 13' \
+  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+  https://terminal.example.com/api/agent/join
+```
+
+The connection remains open after a successful upgrade, so `curl` may exit with a timeout after printing the `101` response.
+
+Alternatively, Shellgate can serve TLS itself:
 
 ```sh
 ./target/release/shellgate \
