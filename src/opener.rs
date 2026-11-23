@@ -20,6 +20,43 @@ const OPENERS: &[&str] = &[
 ];
 const MAX_URL_LENGTH: usize = 16 * 1024;
 
+/// Returns a user-private temporary directory root on Unix when `XDG_RUNTIME_DIR`
+/// passes ownership and permission checks, falling back to `std::env::temp_dir()`.
+pub fn private_temp_base() -> PathBuf {
+    #[cfg(unix)]
+    if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR") {
+        let candidate = PathBuf::from(runtime_dir);
+        if is_safe_private_dir(&candidate) {
+            return candidate;
+        }
+    }
+    env::temp_dir()
+}
+
+#[cfg(unix)]
+fn is_safe_private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    if (meta.permissions().mode() & 0o077) != 0 {
+        return false;
+    }
+    // On Linux (/proc/self exists), verify directory UID matches current process UID.
+    if let Ok(self_meta) = fs::symlink_metadata("/proc/self")
+        && meta.uid() != self_meta.uid()
+    {
+        return false;
+    }
+    true
+}
+
 pub struct BrowserOpeners {
     #[cfg(unix)]
     directory: PathBuf,
@@ -64,7 +101,7 @@ impl BrowserOpeners {
                 .map(|path| OsString::from(format!("{path} --open-url")))
                 .unwrap_or_else(|| OsString::from("shellgate-open"));
             let directory =
-                env::temp_dir().join(format!("shellgate-openers-{}", uuid::Uuid::new_v4()));
+                private_temp_base().join(format!("shellgate-openers-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&directory)?;
             if let Err(error) = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)) {
                 let _ = fs::remove_dir_all(&directory);

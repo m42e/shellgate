@@ -47,6 +47,10 @@ impl PtyProcess {
 }
 
 pub fn spawn_shell() -> io::Result<PtyProcess> {
+    spawn_shell_sized(120, 36)
+}
+
+pub fn spawn_shell_sized(cols: u16, rows: u16) -> io::Result<PtyProcess> {
     let shell = login_shell();
     let mut command = CommandBuilder::new(shell);
     command.arg("-l");
@@ -68,7 +72,7 @@ pub fn spawn_shell() -> io::Result<PtyProcess> {
         command.env("SHELLGATE_OPEN_SOCKET", openers.socket_path());
     }
 
-    let mut process = spawn(command)?;
+    let mut process = spawn_sized(command, cols, rows)?;
     #[cfg(unix)]
     if let Some(openers) = &mut browser_openers {
         process.browser_requests = openers.take_requests();
@@ -92,11 +96,15 @@ fn login_shell() -> String {
 }
 
 fn spawn(command: CommandBuilder) -> io::Result<PtyProcess> {
+    spawn_sized(command, 120, 36)
+}
+
+fn spawn_sized(command: CommandBuilder, cols: u16, rows: u16) -> io::Result<PtyProcess> {
     let system = native_pty_system();
     let pair = system
         .openpty(PtySize {
-            rows: 36,
-            cols: 120,
+            rows: rows.clamp(1, 250),
+            cols: cols.clamp(1, 500),
             pixel_width: 0,
             pixel_height: 0,
         })
