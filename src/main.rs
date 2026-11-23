@@ -1,5 +1,7 @@
 mod config;
+mod crypto;
 mod opener;
+mod protocol;
 mod store;
 mod terminal;
 

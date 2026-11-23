@@ -4,37 +4,145 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use webauthn_rs::prelude::Passkey;
 
+use crate::crypto::P256IdentityKey;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrolledHost {
+    pub id: Uuid,
+    pub name: String,
+    pub agent_public_key: String,
+    pub agent_fingerprint: String,
+    #[serde(default)]
+    pub require_passkey: bool,
+    #[serde(default)]
+    pub require_fresh_auth: bool,
+    pub created_at_epoch_secs: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PersistentState {
     pub user_id: Uuid,
     pub passkeys: Vec<Passkey>,
+    #[serde(default)]
+    pub hub_identity_pkcs8: Option<String>,
+    #[serde(default)]
+    pub local_host_id: Option<Uuid>,
+    #[serde(default)]
+    pub local_identity_pkcs8: Option<String>,
+    #[serde(default)]
+    pub hosts: Vec<EnrolledHost>,
 }
 
 impl PersistentState {
     pub fn load_or_create(path: &Path) -> Result<Self, String> {
-        if path.exists() {
-            let metadata =
-                fs::symlink_metadata(path).map_err(|e| format!("inspect state file: {e}"))?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err("state path must be a regular file, not a symlink".into());
-            }
-            let bytes = fs::read(path).map_err(|e| format!("read state file: {e}"))?;
-            let state: Self =
-                serde_json::from_slice(&bytes).map_err(|e| format!("parse state file: {e}"))?;
-            restrict_file(path)?;
-            Ok(state)
+        let mut state = if path.exists() {
+            let bytes = read_private_file(path, "state")?;
+            serde_json::from_slice(&bytes).map_err(|e| format!("parse state file: {e}"))?
         } else {
-            let state = Self {
+            Self {
                 user_id: Uuid::new_v4(),
                 passkeys: Vec::new(),
-            };
-            store(path, &state)?;
-            Ok(state)
+                hub_identity_pkcs8: None,
+                local_host_id: None,
+                local_identity_pkcs8: None,
+                hosts: Vec::new(),
+            }
+        };
+
+        let mut modified = !path.exists();
+        if state.hub_identity_pkcs8.is_none() {
+            let hub_key = P256IdentityKey::generate()?;
+            state.hub_identity_pkcs8 = Some(hub_key.pkcs8_b64());
+            modified = true;
         }
+        if state.local_host_id.is_none() {
+            state.local_host_id = Some(Uuid::new_v4());
+            modified = true;
+        }
+        if state.local_identity_pkcs8.is_none() {
+            let local_key = P256IdentityKey::generate()?;
+            state.local_identity_pkcs8 = Some(local_key.pkcs8_b64());
+            modified = true;
+        }
+
+        if modified {
+            store_json(path, &state)?;
+        }
+        Ok(state)
+    }
+
+    pub fn hub_identity(&self) -> Result<P256IdentityKey, String> {
+        let encoded = self
+            .hub_identity_pkcs8
+            .as_deref()
+            .ok_or_else(|| "missing hub identity key in state".to_owned())?;
+        P256IdentityKey::from_pkcs8_b64(encoded)
+    }
+
+    pub fn local_identity(&self) -> Result<P256IdentityKey, String> {
+        let encoded = self
+            .local_identity_pkcs8
+            .as_deref()
+            .ok_or_else(|| "missing local identity key in state".to_owned())?;
+        P256IdentityKey::from_pkcs8_b64(encoded)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentState {
+    pub host_id: Uuid,
+    pub host_name: String,
+    pub hub_url: String,
+    pub hub_fingerprint: Option<String>,
+    pub hub_ca_pem_path: Option<String>,
+    pub hub_public_key: String,
+    pub agent_pkcs8: String,
+    pub origin: String,
+    pub rp_id: String,
+    pub require_passkey: bool,
+    pub operator_user_id: Uuid,
+    pub operator_passkeys: Vec<Passkey>,
+}
+
+impl AgentState {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Err(format!(
+                "agent state file {} does not exist; run `shellgate agent join` first",
+                path.display()
+            ));
+        }
+        let bytes = read_private_file(path, "agent state")?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse agent state file: {e}"))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        store_json(path, self)
+    }
+
+    pub fn identity_key(&self) -> Result<P256IdentityKey, String> {
+        P256IdentityKey::from_pkcs8_b64(&self.agent_pkcs8)
     }
 }
 
 pub fn store(path: &Path, state: &PersistentState) -> Result<(), String> {
+    store_json(path, state)
+}
+
+fn read_private_file(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|e| format!("inspect {label} file: {e}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("state path must be a regular file, not a symlink".into());
+    }
+    let bytes = fs::read(path).map_err(|e| format!("read {label} file: {e}"))?;
+    restrict_file(path)?;
+    Ok(bytes)
+}
+
+pub fn store_json<T: Serialize>(path: &Path, state: &T) -> Result<(), String> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         Some(_) => Path::new("."),
@@ -44,6 +152,13 @@ pub fn store(path: &Path, state: &PersistentState) -> Result<(), String> {
     fs::create_dir_all(parent).map_err(|e| format!("create state directory: {e}"))?;
     if created_parent {
         restrict_directory(parent)?;
+    }
+    if path.exists() {
+        let metadata =
+            fs::symlink_metadata(path).map_err(|e| format!("inspect state file: {e}"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("state path must be a regular file, not a symlink".into());
+        }
     }
 
     let temp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
@@ -102,9 +217,11 @@ fn restrict_directory(_path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PersistentState, store};
+    use super::{AgentState, PersistentState, store};
+    use crate::crypto::P256IdentityKey;
     use std::fs;
     use tempfile::tempdir;
+    use uuid::Uuid;
 
     #[test]
     fn creates_and_reloads_state_atomically() {
@@ -113,8 +230,57 @@ mod tests {
         let first = PersistentState::load_or_create(&path).unwrap();
         let second = PersistentState::load_or_create(&path).unwrap();
         assert_eq!(first.user_id, second.user_id);
+        assert_eq!(
+            first.hub_identity().unwrap().public_key_bytes(),
+            second.hub_identity().unwrap().public_key_bytes()
+        );
         assert!(second.passkeys.is_empty());
         store(&path, &second).unwrap();
+    }
+
+    #[test]
+    fn migrates_legacy_state_without_identity_keys() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let legacy_user = Uuid::new_v4();
+        fs::write(
+            &path,
+            format!(r#"{{"user_id":"{legacy_user}","passkeys":[]}}"#),
+        )
+        .unwrap();
+        let migrated = PersistentState::load_or_create(&path).unwrap();
+        assert_eq!(migrated.user_id, legacy_user);
+        assert!(migrated.hub_identity().is_ok());
+        assert!(migrated.local_identity().is_ok());
+    }
+
+    #[test]
+    fn agent_state_roundtrips_with_owner_only_permissions() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        let key = P256IdentityKey::generate().unwrap();
+        let state = AgentState {
+            host_id: Uuid::new_v4(),
+            host_name: "prod-1".to_owned(),
+            hub_url: "https://shell.example.com".to_owned(),
+            hub_fingerprint: Some("sha256:0011".to_owned()),
+            hub_ca_pem_path: None,
+            hub_public_key: key.public_key_b64(),
+            agent_pkcs8: key.pkcs8_b64(),
+            origin: "https://shell.example.com".to_owned(),
+            rp_id: "shell.example.com".to_owned(),
+            require_passkey: true,
+            operator_user_id: Uuid::new_v4(),
+            operator_passkeys: Vec::new(),
+        };
+        state.save(&path).unwrap();
+        let reloaded = AgentState::load(&path).unwrap();
+        assert_eq!(reloaded.host_name, "prod-1");
+        assert!(reloaded.require_passkey);
+        assert_eq!(
+            reloaded.identity_key().unwrap().public_key_bytes(),
+            key.public_key_bytes()
+        );
     }
 
     #[cfg(unix)]
