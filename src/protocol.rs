@@ -79,16 +79,6 @@ impl WireFrame {
         })
     }
 
-    pub fn control(session_id: Uuid, message: &impl Serialize) -> Result<Vec<u8>, String> {
-        let payload = serde_json::to_vec(message).map_err(|e| e.to_string())?;
-        Self {
-            kind: FrameKind::ControlJson,
-            session_id,
-            payload,
-        }
-        .encode()
-    }
-
     pub fn credit(session_id: Uuid, bytes: u32) -> Result<Vec<u8>, String> {
         Self {
             kind: FrameKind::SessionCredit,

@@ -26,18 +26,6 @@ pub enum Direction {
     UploadAgentToClient = 4,
 }
 
-impl Direction {
-    fn from_byte(byte: u8) -> Option<Self> {
-        match byte {
-            1 => Some(Self::ClientToAgent),
-            2 => Some(Self::AgentToClient),
-            3 => Some(Self::UploadClientToAgent),
-            4 => Some(Self::UploadAgentToClient),
-            _ => None,
-        }
-    }
-}
-
 /// Persistent ECDSA P-256 identity keypair used by both the Hub and Host Agents.
 /// Uses IEEE P1363 fixed signatures and uncompressed SEC1 public keys so browsers
 /// can verify signatures natively via Web Crypto (`ECDSA` P-256 / SHA-256).
@@ -634,10 +622,6 @@ fn open_upload_record(
         .len();
     buf.truncate(plain_len);
     Ok(buf)
-}
-
-pub fn direction_from_byte(byte: u8) -> Option<Direction> {
-    Direction::from_byte(byte)
 }
 
 #[cfg(test)]

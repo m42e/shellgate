@@ -46,8 +46,13 @@ impl PtyProcess {
     }
 }
 
-pub fn spawn_shell() -> io::Result<PtyProcess> {
-    spawn_shell_sized(120, 36)
+impl Drop for PtyProcess {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 pub fn spawn_shell_sized(cols: u16, rows: u16) -> io::Result<PtyProcess> {

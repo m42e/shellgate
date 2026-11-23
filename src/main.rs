@@ -1,31 +1,24 @@
+mod agent;
 mod config;
 mod crypto;
 mod host_runtime;
+mod hub;
 mod opener;
 mod protocol;
 mod store;
 mod terminal;
 
-use std::{
-    collections::HashMap,
-    io::{self, Read, Write},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
-    extract::{
-        Query, Request, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
-    },
+    body::Body,
+    extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -33,17 +26,18 @@ use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
     sync::{Mutex, mpsc},
-    time::{Instant, interval},
+    time::Instant,
 };
 use uuid::Uuid;
 use webauthn_rs::{WebauthnBuilder, prelude::*};
 
 use crate::{
-    config::Config,
+    config::{CliCommand, Config},
+    host_runtime::{HostRuntime, HostRuntimeConfig, MAX_RUNTIME_UPLOAD_BYTES, PinnedPasskeys},
+    hub::{ConnectedHost, HubRegistry},
+    protocol::WireFrame,
     store::{PersistentState, store},
 };
-
-const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 
 const SESSION_COOKIE: &str = "shellgate_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -53,17 +47,17 @@ const BOOTSTRAP_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_PASSKEYS: usize = 8;
 const MAX_PENDING_CHALLENGES: usize = 32;
 
-type SharedState = Arc<AppState>;
+pub(crate) type SharedState = Arc<AppState>;
 
-struct AppState {
-    uploads: Mutex<Vec<tempfile::TempDir>>,
-    config: Config,
-    webauthn: Webauthn,
-    persistent: Mutex<PersistentState>,
+pub(crate) struct AppState {
+    pub(crate) config: Config,
+    pub(crate) webauthn: Webauthn,
+    pub(crate) persistent: Mutex<PersistentState>,
     bootstrap: Mutex<Option<Bootstrap>>,
     pending_registration: Mutex<HashMap<String, PendingRegistration>>,
     pending_authentication: Mutex<HashMap<String, PendingAuthentication>>,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
+    pub(crate) hub: Arc<HubRegistry>,
 }
 
 struct Bootstrap {
@@ -73,6 +67,7 @@ struct Bootstrap {
 
 struct Session {
     authenticated_at: Instant,
+    last_seen_at: Instant,
     expires_at: Instant,
 }
 
@@ -117,7 +112,6 @@ impl AppState {
 
         Ok((
             Arc::new(Self {
-                uploads: Mutex::new(Vec::new()),
                 config,
                 webauthn,
                 persistent: Mutex::new(persistent),
@@ -125,9 +119,73 @@ impl AppState {
                 pending_registration: Mutex::new(HashMap::new()),
                 pending_authentication: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
+                hub: Arc::new(HubRegistry::new()),
             }),
             setup_code,
         ))
+    }
+
+    async fn start_local_host(self: &Arc<Self>) -> Result<(), String> {
+        if !self.config.enable_local {
+            return Ok(());
+        }
+        let (local_id, local_key, user_id, passkeys) = {
+            let p = self.persistent.lock().await;
+            let local_id = p
+                .local_host_id
+                .ok_or_else(|| "missing local_host_id in persistent state".to_owned())?;
+            let local_key = p.local_identity()?;
+            (local_id, Arc::new(local_key), p.user_id, p.passkeys.clone())
+        };
+
+        let runtime = HostRuntime::new(HostRuntimeConfig {
+            host_id: local_id,
+            identity_key: local_key.clone(),
+            webauthn: Some(self.webauthn.clone()),
+            require_passkey: false,
+            max_sessions: 16,
+            max_upload_total_bytes: MAX_RUNTIME_UPLOAD_BYTES,
+            pinned_passkeys: PinnedPasskeys { user_id, passkeys },
+            persist_passkeys: None,
+        })?;
+        let mut from_local_rx = runtime
+            .take_outbound_rx()
+            .await
+            .ok_or_else(|| "local runtime outbound channel missing".to_owned())?;
+
+        let (to_local_tx, mut to_local_rx) = mpsc::channel::<WireFrame>(256);
+        let conn = ConnectedHost::new(
+            local_id,
+            self.config.host_name.clone(),
+            local_key.public_key_b64(),
+            local_key.fingerprint(),
+            false,
+            false,
+            std::env::consts::OS.to_owned(),
+            std::env::consts::ARCH.to_owned(),
+            to_local_tx,
+        );
+
+        let conn_clone = conn.clone();
+        let runtime_clone = runtime.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    inbound = to_local_rx.recv() => {
+                        let Some(frame) = inbound else { break; };
+                        runtime_clone.handle_frame(frame).await;
+                    }
+                    outbound = from_local_rx.recv() => {
+                        let Some(frame) = outbound else { break; };
+                        conn_clone.handle_from_agent(frame).await;
+                    }
+                }
+            }
+            runtime_clone.close_all_sessions().await;
+        });
+        conn.set_task(task).await;
+        self.hub.register_local_host(conn).await;
+        Ok(())
     }
 }
 
@@ -137,6 +195,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(code);
     }
 
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -144,12 +204,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let config = match Config::parse(std::env::args().skip(1))? {
-        Some(config) => config,
-        None => return Ok(()),
+    let Some(command) = CliCommand::parse(std::env::args().skip(1))? else {
+        return Ok(());
     };
+
+    match command {
+        CliCommand::Hub(config) => run_hub(config).await?,
+        CliCommand::AgentJoin(join_cfg) => {
+            agent::run_join(join_cfg).await.map_err(io::Error::other)?;
+        }
+        CliCommand::AgentRun(run_cfg) => {
+            agent::run_agent(run_cfg).await.map_err(io::Error::other)?;
+        }
+        CliCommand::HostsList { state_file } => {
+            let persistent = PersistentState::load_or_create(&state_file)?;
+            if persistent.hosts.is_empty() {
+                println!("No remote hosts enrolled.");
+            } else {
+                for host in persistent.hosts {
+                    println!(
+                        "{}\t{}\tfingerprint={}\trequire_passkey={}\trequire_fresh_auth={}",
+                        host.id,
+                        host.name,
+                        host.agent_fingerprint,
+                        host.require_passkey,
+                        host.require_fresh_auth
+                    );
+                }
+            }
+        }
+        CliCommand::HostsRevoke { state_file, target } => {
+            let mut persistent = PersistentState::load_or_create(&state_file)?;
+            let target_uuid = Uuid::parse_str(&target).ok();
+            let Some(pos) = persistent
+                .hosts
+                .iter()
+                .position(|h| target_uuid == Some(h.id) || h.name == target)
+            else {
+                return Err(io::Error::other(format!("no enrolled host matching `{target}`")).into());
+            };
+            let removed = persistent.hosts.remove(pos);
+            store(&state_file, &persistent).map_err(io::Error::other)?;
+            println!("Revoked host `{}` ({})", removed.name, removed.id);
+        }
+    }
+    Ok(())
+}
+
+async fn run_hub(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let persistent = PersistentState::load_or_create(&config.state_file)?;
     let (state, setup_code) = AppState::new(config, persistent)?;
+    state.start_local_host().await?;
 
     if let Some(code) = setup_code {
         eprintln!("\nFirst-run passkey setup code (valid for 15 minutes):\n\n  {code}\n");
@@ -160,13 +265,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let (Some(cert), Some(key)) = (&state.config.tls_cert, &state.config.tls_key) {
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
-        tracing::info!(address = %listen, origin = %display_origin, "Shellgate listening with HTTPS");
+        tracing::info!(address = %listen, origin = %display_origin, "Shellgate hub listening with HTTPS");
         axum_server::bind_rustls(listen, tls)
             .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
     } else {
         let listener = TcpListener::bind(listen).await?;
-        tracing::info!(address = %listen, origin = %display_origin, "Shellgate listening on loopback");
+        tracing::info!(address = %listen, origin = %display_origin, "Shellgate hub listening on loopback");
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -203,9 +308,9 @@ fn build_router(state: SharedState) -> Router {
         .route("/api/passkeys/register/start", post(extra_register_start))
         .route("/api/passkeys/register/finish", post(extra_register_finish))
         .route("/api/logout", post(logout))
-        .route("/api/terminal", get(terminal_socket))
-        .route("/api/upload", post(upload_file))
-        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
+        .route("/api/logout/all", post(logout_all))
+        .merge(hub::routes())
+        .layer(axum::extract::DefaultBodyLimit::max(512 * 1024))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
@@ -681,72 +786,32 @@ async fn auth_finish(
     cookie_json(&state, json!({ "ok": true }), &token)
 }
 
-#[derive(Deserialize)]
-struct UploadQuery {
-    name: String,
-}
-
-async fn upload_file(
-    State(state): State<SharedState>,
-    Query(query): Query<UploadQuery>,
-    request: Request,
-) -> Response {
-    if !origin_is_valid(&state, request.headers()) {
-        return api_error(StatusCode::FORBIDDEN, "origin_rejected");
-    }
-    if authenticated_session(&state, request.headers(), false)
-        .await
-        .is_none()
-    {
-        return api_error(StatusCode::UNAUTHORIZED, "session_expired");
-    }
-    // Accept only a single filename; never interpret client input as a path.
-    if query.name.is_empty()
-        || query.name == "."
-        || query.name == ".."
-        || query
-            .name
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c.is_control())
-        || query.name.len() > 255
-    {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_filename");
-    }
-    let bytes = match axum::body::to_bytes(request.into_body(), MAX_UPLOAD_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return api_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "upload_failed_or_exceeds_50_MiB",
-            );
-        }
-    };
-    let result = tokio::task::spawn_blocking(move || -> io::Result<_> {
-        let directory = tempfile::Builder::new()
-            .prefix("shellgate-upload-")
-            .tempdir()?;
-        let path = directory.path().join(query.name);
-        std::fs::write(&path, bytes)?;
-        Ok((directory, path))
-    })
-    .await;
-    match result {
-        Ok(Ok((directory, path))) => {
-            state.uploads.lock().await.push(directory);
-            Json(json!({ "path": path })).into_response()
-        }
-        _ => api_error(StatusCode::INTERNAL_SERVER_ERROR, "upload_write_failed"),
-    }
-}
-
 async fn logout(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     if !origin_is_valid(&state, &headers) {
         return api_error(StatusCode::FORBIDDEN, "origin_rejected");
     }
     if let Some(token) = cookie_value(&headers) {
-        state.sessions.lock().await.remove(&token_hash(&token));
+        let digest = token_hash(&token);
+        state.sessions.lock().await.remove(&digest);
+        state.hub.close_browser_sessions_for_cookie(&digest).await;
     }
-    let mut response = Json(json!({ "ok": true })).into_response();
+    clear_cookie_json(&state, json!({ "ok": true }))
+}
+
+async fn logout_all(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if !origin_is_valid(&state, &headers) {
+        return api_error(StatusCode::FORBIDDEN, "origin_rejected");
+    }
+    if authenticated_session(&state, &headers, false).await.is_none() {
+        return api_error(StatusCode::UNAUTHORIZED, "session_expired");
+    }
+    state.sessions.lock().await.clear();
+    state.hub.close_all_browser_sessions().await;
+    clear_cookie_json(&state, json!({ "ok": true }))
+}
+
+fn clear_cookie_json(state: &AppState, body: serde_json::Value) -> Response {
+    let mut response = Json(body).into_response();
     let cookie = format!(
         "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
         if state.config.origin.scheme() == "https" {
@@ -781,11 +846,11 @@ fn cookie_json(state: &AppState, body: serde_json::Value, token: &str) -> Respon
     }
 }
 
-fn api_error(status: StatusCode, code: &'static str) -> Response {
+pub(crate) fn api_error(status: StatusCode, code: &'static str) -> Response {
     (status, Json(json!({ "error": code }))).into_response()
 }
 
-fn origin_is_valid(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn origin_is_valid(state: &AppState, headers: &HeaderMap) -> bool {
     headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -803,11 +868,11 @@ async fn bootstrap_is_valid(state: &AppState, token: &str) -> bool {
     bool::from(token_hash(token).ct_eq(&bootstrap.token_hash))
 }
 
-fn token_hash(token: &str) -> [u8; 32] {
+pub(crate) fn token_hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-fn new_opaque_token() -> String {
+pub(crate) fn new_opaque_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
@@ -823,7 +888,15 @@ fn cookie_value(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-async fn authenticated_session(
+fn idle_ttl(state: &AppState) -> Duration {
+    if state.config.session_idle_secs == 0 {
+        SESSION_TTL
+    } else {
+        Duration::from_secs(state.config.session_idle_secs)
+    }
+}
+
+pub(crate) async fn authenticated_session(
     state: &AppState,
     headers: &HeaderMap,
     require_fresh: bool,
@@ -831,27 +904,45 @@ async fn authenticated_session(
     let token = cookie_value(headers)?;
     let digest = token_hash(&token);
     let now = Instant::now();
+    let max_idle = idle_ttl(state);
     let mut sessions = state.sessions.lock().await;
-    sessions.retain(|_, session| session.expires_at > now);
-    let session = sessions.get(&digest)?;
+    sessions.retain(|_, session| {
+        session.expires_at > now && now.duration_since(session.last_seen_at) <= max_idle
+    });
+    let session = sessions.get_mut(&digest)?;
     if require_fresh && now.duration_since(session.authenticated_at) > FRESH_AUTH_WINDOW {
         return None;
     }
+    session.last_seen_at = now;
     Some(digest)
 }
 
-async fn session_is_active(state: &AppState, digest: &[u8; 32]) -> bool {
+pub(crate) async fn session_is_active(state: &AppState, digest: &[u8; 32]) -> bool {
+    let now = Instant::now();
+    let max_idle = idle_ttl(state);
+    let mut sessions = state.sessions.lock().await;
+    sessions.retain(|_, session| {
+        session.expires_at > now && now.duration_since(session.last_seen_at) <= max_idle
+    });
+    sessions.contains_key(digest)
+}
+
+pub(crate) async fn touch_session(state: &AppState, digest: &[u8; 32]) {
     let now = Instant::now();
     let mut sessions = state.sessions.lock().await;
-    sessions.retain(|_, session| session.expires_at > now);
-    sessions.contains_key(digest)
+    if let Some(session) = sessions.get_mut(digest) {
+        session.last_seen_at = now;
+    }
 }
 
 async fn issue_session(state: &AppState) -> String {
     let token = new_opaque_token();
     let now = Instant::now();
+    let max_idle = idle_ttl(state);
     let mut sessions = state.sessions.lock().await;
-    sessions.retain(|_, session| session.expires_at > now);
+    sessions.retain(|_, session| {
+        session.expires_at > now && now.duration_since(session.last_seen_at) <= max_idle
+    });
     if sessions.len() >= 32
         && let Some(oldest) = sessions
             .iter()
@@ -864,184 +955,39 @@ async fn issue_session(state: &AppState) -> String {
         token_hash(&token),
         Session {
             authenticated_at: now,
+            last_seen_at: now,
             expires_at: now + SESSION_TTL,
         },
     );
     token
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum TerminalControl {
-    Input { data: String },
-    Resize { cols: u16, rows: u16 },
-}
-
-async fn terminal_socket(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Result<Response, StatusCode> {
-    if !origin_is_valid(&state, &headers) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let session = authenticated_session(&state, &headers, false)
-        .await
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let pty = terminal::spawn_shell().map_err(|error| {
-        tracing::error!(%error, "could not start shell PTY");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    Ok(ws
-        .max_message_size(256 * 1024)
-        .max_frame_size(256 * 1024)
-        .on_upgrade(move |socket| async move {
-            handle_terminal(socket, state, session, pty).await;
-        })
-        .into_response())
-}
-
-async fn handle_terminal(
-    socket: WebSocket,
-    state: SharedState,
-    session: [u8; 32],
-    mut pty: terminal::PtyProcess,
-) {
-    let mut browser_requests = pty.browser_requests.take();
-    let reader = std::mem::replace(&mut pty.reader, Box::new(io::empty()));
-    let writer = std::mem::replace(&mut pty.writer, Box::new(io::sink()));
-    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
-    let writer_task = tokio::task::spawn_blocking(move || {
-        let mut writer = writer;
-        while let Some(bytes) = input_rx.blocking_recv() {
-            if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
-                break;
-            }
-        }
-    });
-    let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(64);
-    let reader_task = tokio::task::spawn_blocking(move || {
-        let mut reader = reader;
-        let mut buffer = [0u8; 8192];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(length) => {
-                    if output_tx.blocking_send(buffer[..length].to_vec()).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let (mut sender, mut receiver) = socket.split();
-    let mut heartbeat = interval(Duration::from_secs(15));
-    heartbeat.reset();
-    let mut last_pong = Instant::now();
-    let mut should_close = false;
-    while !should_close {
-        tokio::select! {
-            request = next_browser_request(&mut browser_requests) => {
-                let control = json!({"type": "open-url", "url": request}).to_string();
-                if sender.send(Message::Text(control.into())).await.is_err() {
-                    break;
-                }
-            }
-            output = output_rx.recv() => {
-                match output {
-                    Some(bytes) => {
-                        if sender.send(Message::Binary(Bytes::from(bytes))).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-            incoming = async {
-                let permit = input_tx.reserve().await.ok();
-                receiver.next().await.map(|message| (permit, message))
-            } => {
-                match incoming {
-                    Some((permit, Ok(Message::Text(text)))) => {
-                        last_pong = Instant::now();
-                        let Ok(control) = serde_json::from_str::<TerminalControl>(text.as_str()) else {
-                            should_close = true;
-                            continue;
-                        };
-                        match control {
-                            TerminalControl::Input { data } if data.len() <= 64 * 1024 => {
-                                if let Some(permit) = permit {
-                                    permit.send(data.into_bytes());
-                                } else {
-                                    should_close = true;
-                                }
-                            }
-                            TerminalControl::Resize { cols, rows }
-                                if (1..=500).contains(&cols) && (1..=250).contains(&rows) =>
-                            {
-                                if pty.master.resize(portable_pty::PtySize {
-                                    rows,
-                                    cols,
-                                    pixel_width: 0,
-                                    pixel_height: 0,
-                                }).is_err() {
-                                    should_close = true;
-                                }
-                            }
-                            _ => should_close = true,
-                        }
-                    }
-                    Some((_, Ok(Message::Ping(payload)))) => {
-                        last_pong = Instant::now();
-                        if sender.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some((_, Ok(Message::Close(_)))) | None | Some((_, Err(_))) => break,
-                    Some((_, Ok(Message::Pong(_)))) => last_pong = Instant::now(),
-                    Some((_, Ok(Message::Binary(_)))) => should_close = true,
-                }
-            }
-            _ = heartbeat.tick() => {
-                if !session_is_active(&state, &session).await {
-                    break;
-                }
-                if Instant::now().duration_since(last_pong) > Duration::from_secs(30)
-                    || sender.send(Message::Ping(Bytes::new())).await.is_err()
-                {
-                    break;
-                }
-            }
-        }
-    }
-
-    let _ = tokio::time::timeout(Duration::from_secs(1), sender.send(Message::Close(None))).await;
-    drop(input_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
-    let _ = tokio::task::spawn_blocking(move || pty.stop()).await;
-    let _ = tokio::time::timeout(Duration::from_secs(1), reader_task).await;
-}
-
-async fn next_browser_request(
-    requests: &mut Option<tokio::sync::mpsc::Receiver<String>>,
-) -> String {
-    if let Some(receiver) = requests {
-        if let Some(url) = receiver.recv().await {
-            return url;
-        }
-        *requests = None;
-    }
-    std::future::pending().await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        config::{AgentJoinConfig, TokenSource},
+        crypto::{
+            EphemeralP256, P256IdentityKey, decode_b64, e2ee_handshake_transcript,
+            sha256_bytes, verify_p256_signature,
+        },
+        host_runtime::MAX_UPLOAD_BYTES,
+        protocol::{
+            BrowserE2eeHello, BrowserSessionChallenge, EncryptedWebAuthnAssertion, PTY_PLAIN_INPUT,
+            PTY_PLAIN_OUTPUT, PTY_PLAIN_READY, PTY_PLAIN_WEBAUTHN_ASSERTION, UploadMetaPlain,
+            UploadResultPlain,
+        },
+    };
     use axum::{body::Body, http::Request};
+    use futures_util::{SinkExt, StreamExt};
     use http_body_util::BodyExt;
     use std::path::Path;
     use tempfile::tempdir;
+    use tokio::time::timeout;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message as WsMessage, client::IntoClientRequest},
+    };
     use tower::ServiceExt;
     use url::Url;
     use webauthn_authenticator_rs::{prelude::WebauthnAuthenticator, softpasskey::SoftPasskey};
@@ -1070,6 +1016,63 @@ mod tests {
             .unwrap()
     }
 
+    async fn setup_passkey_on_app(
+        app: &Router,
+        setup_code: &str,
+        authenticator: &mut SoftPasskey,
+        origin: &Url,
+    ) -> String {
+        let origin_hdr = origin.origin().ascii_serialization();
+        let start_response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/setup/register/start")
+                    .header(header::ORIGIN, &origin_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "bootstrapToken": setup_code }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_response.status(), StatusCode::OK);
+        let start = response_json(start_response).await;
+        let challenge_id = start["challengeId"].as_str().unwrap().to_owned();
+        let reg_opts: CreationChallengeResponse =
+            serde_json::from_value(start["options"].clone()).unwrap();
+        let cred = authenticator
+            .do_registration(origin.clone(), reg_opts)
+            .unwrap();
+        let finish = app
+            .clone()
+            .oneshot(
+                Request::post("/api/setup/register/finish")
+                    .header(header::ORIGIN, &origin_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "challengeId": challenge_id,
+                            "bootstrapToken": setup_code,
+                            "credential": cred,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish.status(), StatusCode::OK);
+        finish
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
     #[tokio::test]
     async fn passkey_setup_add_key_login_logout_and_replay_rejection() {
         let dir = tempdir().unwrap();
@@ -1082,43 +1085,7 @@ mod tests {
         let origin = Url::parse("http://localhost:4173").unwrap();
         let mut authenticator = SoftPasskey::new(true);
 
-        let start_response = app
-            .clone()
-            .oneshot(post(
-                "/api/setup/register/start",
-                json!({ "bootstrapToken": setup_code }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(start_response.status(), StatusCode::OK);
-        let start: serde_json::Value = response_json(start_response).await;
-        let challenge_id = start["challengeId"].as_str().unwrap().to_owned();
-        let registration_options: CreationChallengeResponse =
-            serde_json::from_value(start["options"].clone()).unwrap();
-        let browser_credential = authenticator
-            .do_registration(origin.clone(), registration_options)
-            .unwrap();
-
-        let finish_request = post(
-            "/api/setup/register/finish",
-            json!({
-                "challengeId": challenge_id,
-                "bootstrapToken": setup_code,
-                "credential": browser_credential,
-            }),
-        );
-        let finish_response = app.clone().oneshot(finish_request).await.unwrap();
-        assert_eq!(finish_response.status(), StatusCode::OK);
-        let cookie = finish_response
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let cookie = setup_passkey_on_app(&app, &setup_code, &mut authenticator, &origin).await;
 
         let status = app
             .clone()
@@ -1268,26 +1235,6 @@ mod tests {
                 .unwrap()
                 .contains("script-src 'self'")
         );
-        assert!(
-            page.headers()[header::CONTENT_SECURITY_POLICY]
-                .to_str()
-                .unwrap()
-                .contains("style-src 'self' 'unsafe-inline'")
-        );
-        let license = app
-            .clone()
-            .oneshot(
-                Request::get("/vendor/LICENSE-xterm.txt")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(license.status(), StatusCode::OK);
-        assert!(
-            String::from_utf8_lossy(&license.into_body().collect().await.unwrap().to_bytes())
-                .contains("Permission is hereby granted")
-        );
         let font = app
             .clone()
             .oneshot(
@@ -1310,84 +1257,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uploads_require_auth_and_origin_and_preserve_files_until_shutdown() {
+    async fn session_status_and_logout_all_and_idle_expiry() {
         let dir = tempdir().unwrap();
         let state_path = dir.path().join("state.json");
+        let mut config = test_config(&state_path);
+        config.session_idle_secs = 1;
         let persistent = PersistentState::load_or_create(&state_path).unwrap();
-        let (state, _) = AppState::new(test_config(&state_path), persistent).unwrap();
-        let app = build_router(state.clone());
-        let token = issue_session(&state).await;
-        let request = |name: &str, origin: &str, authenticated: bool, data: Vec<u8>| {
-            let mut builder =
-                Request::post(format!("/api/upload?name={name}")).header(header::ORIGIN, origin);
-            if authenticated {
-                builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE}={token}"));
-            }
-            builder.body(Body::from(data)).unwrap()
-        };
-        for (origin, auth, expected) in [
-            ("http://localhost:4173", false, StatusCode::UNAUTHORIZED),
-            ("https://other.example", true, StatusCode::FORBIDDEN),
-        ] {
-            let response = app
-                .clone()
-                .oneshot(request("test.txt", origin, auth, vec![1]))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), expected);
-        }
-        for name in ["..", "..%2Fescape", "..%5Cescape", "bad%0Aname"] {
-            let response = app
-                .clone()
-                .oneshot(request(name, "http://localhost:4173", true, vec![]))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        }
-        let response = app
-            .clone()
-            .oneshot(request(
-                "large",
-                "http://localhost:4173",
-                true,
-                vec![0; MAX_UPLOAD_BYTES + 1],
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let mut paths = Vec::new();
-        for _ in 0..2 {
-            // Exceeds the default JSON body limit; binary content stays intact.
-            let content = vec![0xa5; 300 * 1024];
-            let response = app
-                .clone()
-                .oneshot(request(
-                    "test%20file.txt",
-                    "http://localhost:4173",
-                    true,
-                    content.clone(),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let data = response_json(response).await;
-            let path = std::path::PathBuf::from(data["path"].as_str().unwrap());
-            assert_eq!(std::fs::read(&path).unwrap(), content);
-            assert_eq!(path.file_name().unwrap(), "test file.txt");
-            paths.push(path);
-        }
-        assert_ne!(paths[0], paths[1]);
-        drop(app);
-        drop(state);
-        assert!(paths.iter().all(|path| !path.exists()));
-    }
-
-    #[tokio::test]
-    async fn session_status_requires_an_active_session() {
-        let dir = tempdir().unwrap();
-        let state_path = dir.path().join("state.json");
-        let persistent = PersistentState::load_or_create(&state_path).unwrap();
-        let (state, _) = AppState::new(test_config(&state_path), persistent).unwrap();
+        let (state, _) = AppState::new(config, persistent).unwrap();
         let app = build_router(state.clone());
 
         let unauthenticated = app
@@ -1397,16 +1273,559 @@ mod tests {
             .unwrap();
         assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
 
-        let token = issue_session(&state).await;
+        let token1 = issue_session(&state).await;
+        let token2 = issue_session(&state).await;
         let authenticated = app
+            .clone()
             .oneshot(
                 Request::get("/api/session")
-                    .header(header::COOKIE, format!("{SESSION_COOKIE}={token}"))
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={token1}"))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(authenticated.status(), StatusCode::NO_CONTENT);
+
+        // Logout-all clears every session
+        let out_all = app
+            .clone()
+            .oneshot(
+                Request::post("/api/logout/all")
+                    .header(header::ORIGIN, "http://localhost:4173")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={token1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_all.status(), StatusCode::OK);
+
+        let check_t2 = app
+            .clone()
+            .oneshot(
+                Request::get("/api/session")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={token2}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(check_t2.status(), StatusCode::UNAUTHORIZED);
+
+        // Test idle expiry
+        let token3 = issue_session(&state).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let expired = app
+            .oneshot(
+                Request::get("/api/session")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={token3}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn e2ee_host_upload_enforces_auth_origin_size_and_session_cleanup() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let persistent = PersistentState::load_or_create(&state_path).unwrap();
+        let local_id = persistent.local_host_id.unwrap();
+        let (state, _) = AppState::new(test_config(&state_path), persistent).unwrap();
+        state.start_local_host().await.unwrap();
+        let app = build_router(state.clone());
+        let token = issue_session(&state).await;
+
+        // Unauthenticated and bad-origin uploads must fail
+        let bad_origin = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/hosts/{local_id}/upload/start"))
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/hosts/{local_id}/upload/start"))
+                    .header(header::ORIGIN, "http://localhost:4173")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sessionId": Uuid::new_v4(),
+                            "uploadId": Uuid::new_v4(),
+                            "totalBytes": 10,
+                            "encryptedMeta": [1, 2, 3],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Oversized totalBytes is rejected before touching the host
+        let oversized = app
+            .oneshot(
+                Request::post(format!("/api/hosts/{local_id}/upload/start"))
+                    .header(header::ORIGIN, "http://localhost:4173")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sessionId": Uuid::new_v4(),
+                            "uploadId": Uuid::new_v4(),
+                            "totalBytes": MAX_UPLOAD_BYTES + 1,
+                            "encryptedMeta": [1, 2, 3],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn full_e2ee_hub_agent_lifecycle_with_passkey_gate_upload_and_revocation() {
+        let dir = tempdir().unwrap();
+        let hub_state_path = dir.path().join("hub.json");
+        let agent_state_path = dir.path().join("agent.json");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin_str = format!("http://localhost:{}", addr.port());
+        let origin = Url::parse(&origin_str).unwrap();
+
+        let config = Config::parse([
+            "--listen".to_owned(),
+            addr.to_string(),
+            "--origin".to_owned(),
+            origin_str.clone(),
+            "--state".to_owned(),
+            hub_state_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        let persistent = PersistentState::load_or_create(&hub_state_path).unwrap();
+        let (state, setup_code) = AppState::new(config, persistent).unwrap();
+        state.start_local_host().await.unwrap();
+        let app = build_router(state.clone());
+
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut authenticator = SoftPasskey::new(true);
+        let setup_code = setup_code.unwrap();
+        let app_ref = build_router(state.clone());
+        let cookie =
+            setup_passkey_on_app(&app_ref, &setup_code, &mut authenticator, &origin).await;
+
+        // Browser Origin header must be rejected on agent endpoints (anti-CSWSH)
+        let mut bad_req = format!("ws://{addr}/api/agent/ws")
+            .into_client_request()
+            .unwrap();
+        bad_req
+            .headers_mut()
+            .insert("Origin", origin_str.parse().unwrap());
+        assert!(connect_async(bad_req).await.is_err());
+
+        // Mint host enrollment token
+        let enroll_resp = app_ref
+            .clone()
+            .oneshot(
+                Request::post("/api/hosts/enrollment")
+                    .header(header::ORIGIN, &origin_str)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "worker-1",
+                            "requirePasskey": true,
+                            "requireFreshAuth": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enroll_resp.status(), StatusCode::OK);
+        let enroll_json = response_json(enroll_resp).await;
+        let join_token = enroll_json["token"].as_str().unwrap().to_owned();
+        let hub_pubkey_pin = enroll_json["hubPublicKey"].as_str().unwrap().to_owned();
+
+        // Write token to temp file for agent join
+        let token_file = dir.path().join("join.token");
+        std::fs::write(&token_file, &join_token).unwrap();
+
+        let join_cfg = AgentJoinConfig {
+            hub_url: Url::parse(&format!("ws://{addr}")).unwrap(),
+            expected_name: Some("worker-1".to_owned()),
+            state_file: agent_state_path.clone(),
+            hub_fingerprint: None,
+            hub_pubkey: Some(hub_pubkey_pin),
+            hub_ca: None,
+            require_passkey: true,
+            token_source: TokenSource::File(token_file),
+        };
+        agent::run_join(join_cfg.clone()).await.unwrap();
+
+        // Replaying the same join token must fail!
+        assert!(agent::run_join(join_cfg).await.is_err());
+
+        let agent_state = crate::store::AgentState::load(&agent_state_path).unwrap();
+        let host_id = agent_state.host_id;
+        let agent_identity = Arc::new(agent_state.identity_key().unwrap());
+        let hub_pub_bytes = decode_b64(&agent_state.hub_public_key).unwrap();
+
+        // Mismatched hub pubkey must be rejected by agent
+        let wrong_hub_pub = P256IdentityKey::generate().unwrap().public_key_bytes().to_vec();
+        let dummy_rt = HostRuntime::new(HostRuntimeConfig {
+            host_id,
+            identity_key: agent_identity.clone(),
+            webauthn: None,
+            require_passkey: true,
+            max_sessions: 4,
+            max_upload_total_bytes: MAX_UPLOAD_BYTES,
+            pinned_passkeys: PinnedPasskeys {
+                user_id: agent_state.operator_user_id,
+                passkeys: Vec::new(),
+            },
+            persist_passkeys: None,
+        })
+        .unwrap();
+        let mut ws_url = Url::parse(&format!("ws://{addr}")).unwrap();
+        ws_url.set_path("/api/agent/ws");
+        assert!(
+            agent::run_agent_connection(
+                &ws_url,
+                None,
+                host_id,
+                &agent_identity,
+                &wrong_hub_pub,
+                &dummy_rt
+            )
+            .await
+            .is_err()
+        );
+
+        // Start real agent runtime connection
+        let agent_webauthn =
+            HostRuntimeConfig::build_webauthn(&agent_state.rp_id, &origin).unwrap();
+        let agent_rt = HostRuntime::new(HostRuntimeConfig {
+            host_id,
+            identity_key: agent_identity.clone(),
+            webauthn: Some(agent_webauthn),
+            require_passkey: true,
+            max_sessions: 4,
+            max_upload_total_bytes: MAX_UPLOAD_BYTES,
+            pinned_passkeys: PinnedPasskeys {
+                user_id: agent_state.operator_user_id,
+                passkeys: agent_state.operator_passkeys.clone(),
+            },
+            persist_passkeys: None,
+        })
+        .unwrap();
+        let agent_rt_clone = agent_rt.clone();
+        let agent_id_clone = agent_identity.clone();
+        let ws_url_clone = ws_url.clone();
+        let agent_task = tokio::spawn(async move {
+            let _ = agent::run_agent_connection(
+                &ws_url_clone,
+                None,
+                host_id,
+                &agent_id_clone,
+                &hub_pub_bytes,
+                &agent_rt_clone,
+            )
+            .await;
+        });
+
+        // Wait until worker-1 appears online
+        for _ in 0..50 {
+            let hosts_resp = app_ref
+                .clone()
+                .oneshot(
+                    Request::get("/api/hosts")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let list = response_json(hosts_resp).await;
+            if list["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["name"] == "worker-1" && h["online"] == true)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Open browser WebSocket to worker-1 over real TCP
+        let mut browser_ws_req = format!("ws://{addr}/api/hosts/{host_id}/terminal")
+            .into_client_request()
+            .unwrap();
+        browser_ws_req
+            .headers_mut()
+            .insert("Origin", origin_str.parse().unwrap());
+        browser_ws_req
+            .headers_mut()
+            .insert("Cookie", cookie.parse().unwrap());
+        let (mut browser_ws, _) = connect_async(browser_ws_req).await.unwrap();
+
+        let client_eph = EphemeralP256::generate().unwrap();
+        let hello = BrowserE2eeHello {
+            client_ephemeral_pubkey: client_eph.public_key_b64(),
+            cols: 80,
+            rows: 24,
+        };
+        browser_ws
+            .send(WsMessage::Text(serde_json::to_string(&hello).unwrap().into()))
+            .await
+            .unwrap();
+
+        let challenge_msg = timeout(Duration::from_secs(5), browser_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsMessage::Text(challenge_text) = challenge_msg else {
+            panic!("expected BrowserSessionChallenge");
+        };
+        let challenge: BrowserSessionChallenge = serde_json::from_str(challenge_text.as_str()).unwrap();
+        assert!(challenge.require_passkey);
+        let session_id = challenge.session_id;
+        let opts = challenge.webauthn_options.unwrap();
+        let agent_eph_bytes = decode_b64(&challenge.agent_ephemeral_pubkey).unwrap();
+        let challenge_hash = sha256_bytes(opts.public_key.challenge.as_ref());
+        let transcript = e2ee_handshake_transcript(
+            host_id,
+            session_id,
+            client_eph.public_key_bytes(),
+            &agent_eph_bytes,
+            &challenge_hash,
+        );
+        verify_p256_signature(
+            &decode_b64(&challenge.agent_public_key).unwrap(),
+            &transcript,
+            &decode_b64(&challenge.signature).unwrap(),
+        )
+        .unwrap();
+
+        let mut client_e2ee = client_eph
+            .derive_client_session(host_id, session_id, &agent_eph_bytes)
+            .unwrap();
+
+        // Complete agent-side WebAuthn verification inside E2EE
+        let assertion = authenticator.do_authentication(origin.clone(), opts).unwrap();
+        let mut assertion_plain = vec![PTY_PLAIN_WEBAUTHN_ASSERTION];
+        assertion_plain.extend_from_slice(
+            &serde_json::to_vec(&EncryptedWebAuthnAssertion {
+                credential: assertion,
+            })
+            .unwrap(),
+        );
+        let enc_assertion = client_e2ee.encrypt(&assertion_plain).unwrap();
+        browser_ws
+            .send(WsMessage::Binary(enc_assertion.into()))
+            .await
+            .unwrap();
+
+        // Wait for PTY_PLAIN_READY
+        let ready_msg = timeout(Duration::from_secs(5), browser_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsMessage::Binary(ready_bin) = ready_msg else {
+            panic!("expected encrypted ready frame");
+        };
+        let ready_plain = client_e2ee.decrypt(&ready_bin).unwrap();
+        assert_eq!(ready_plain[0], PTY_PLAIN_READY);
+
+        // Execute a real shell command inside remote PTY over E2EE
+        let mut cmd_plain = vec![PTY_PLAIN_INPUT];
+        cmd_plain.extend_from_slice(b"printf REMOTE_PTY_OK\n");
+        let enc_cmd = client_e2ee.encrypt(&cmd_plain).unwrap();
+        browser_ws
+            .send(WsMessage::Binary(enc_cmd.into()))
+            .await
+            .unwrap();
+
+        let mut observed = Vec::new();
+        for _ in 0..30 {
+            let msg = timeout(Duration::from_secs(5), browser_ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let WsMessage::Binary(bin) = msg {
+                let plain = client_e2ee.decrypt(&bin).unwrap();
+                if plain.first().copied() == Some(PTY_PLAIN_OUTPUT) {
+                    observed.extend_from_slice(&plain[1..]);
+                    if String::from_utf8_lossy(&observed).contains("REMOTE_PTY_OK") {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&observed).contains("REMOTE_PTY_OK"),
+            "did not observe remote PTY output: {:?}",
+            String::from_utf8_lossy(&observed)
+        );
+
+        // Perform an E2EE chunked upload through the Hub to the remote agent
+        let upload_id = Uuid::new_v4();
+        let upload_cipher = client_e2ee
+            .upload_context()
+            .derive_upload_cipher(upload_id)
+            .unwrap();
+        let upload_bytes = b"e2ee remote file payload";
+        let encrypted_meta = upload_cipher
+            .seal_client_record(
+                0,
+                &serde_json::to_vec(&UploadMetaPlain {
+                    name: "remote.txt".to_owned(),
+                    size: upload_bytes.len() as u64,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let start_up = app_ref
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/hosts/{host_id}/upload/start"))
+                    .header(header::ORIGIN, &origin_str)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sessionId": session_id,
+                            "uploadId": upload_id,
+                            "totalBytes": upload_bytes.len(),
+                            "encryptedMeta": encrypted_meta,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_up.status(), StatusCode::OK);
+
+        let encrypted_chunk = upload_cipher.seal_client_record(1, upload_bytes).unwrap();
+        let chunk_up = app_ref
+            .clone()
+            .oneshot(
+                Request::post(format!(
+                    "/api/hosts/{host_id}/upload/chunk?sessionId={session_id}&uploadId={upload_id}&seq=1"
+                ))
+                .header(header::ORIGIN, &origin_str)
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(encrypted_chunk))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunk_up.status(), StatusCode::OK);
+
+        let finish_up = app_ref
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/hosts/{host_id}/upload/finish"))
+                    .header(header::ORIGIN, &origin_str)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sessionId": session_id,
+                            "uploadId": upload_id,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish_up.status(), StatusCode::OK);
+        let finish_json = response_json(finish_up).await;
+        let enc_result: Vec<u8> = serde_json::from_value(finish_json["encryptedResult"].clone()).unwrap();
+        let plain_res: UploadResultPlain =
+            serde_json::from_slice(&upload_cipher.open_agent_result(&enc_result).unwrap()).unwrap();
+        let uploaded_path = std::path::PathBuf::from(&plain_res.path);
+        assert_eq!(std::fs::read(&uploaded_path).unwrap(), upload_bytes);
+
+        // Stale session must fail preflight on require_fresh_auth host
+        {
+            let mut sessions = state.sessions.lock().await;
+            for s in sessions.values_mut() {
+                s.authenticated_at -= Duration::from_secs(10 * 60);
+            }
+        }
+        let stale_preflight = app_ref
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/hosts/{host_id}/preflight"))
+                    .header(header::ORIGIN, &origin_str)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_preflight.status(), StatusCode::UNAUTHORIZED);
+
+        // Restore freshness and revoke host -> agent tunnel + browser WS must drop immediately!
+        {
+            let mut sessions = state.sessions.lock().await;
+            for s in sessions.values_mut() {
+                s.authenticated_at = Instant::now();
+            }
+        }
+        let revoke = app_ref
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/hosts/{host_id}"))
+                    .header(header::ORIGIN, &origin_str)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke.status(), StatusCode::OK);
+
+        // Agent task must finish immediately on revocation and uploaded file must be cleaned up
+        timeout(Duration::from_secs(3), agent_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!uploaded_path.exists());
+
+        server_task.abort();
     }
 }

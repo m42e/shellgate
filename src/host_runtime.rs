@@ -3,7 +3,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -31,7 +34,6 @@ use crate::{
 
 pub const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_RUNTIME_UPLOAD_BYTES: u64 = 200 * 1024 * 1024;
-pub const MAX_CONCURRENT_SESSIONS: usize = 16;
 pub const MAX_UPLOADS_PER_SESSION: usize = 32;
 pub const MAX_PENDING_PASSKEY_UPDATES: usize = 8;
 const PASSKEY_UPDATE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -97,6 +99,7 @@ struct SessionRuntime {
     sender_task: tokio::task::JoinHandle<()>,
     client_frame_tx: mpsc::Sender<Vec<u8>>,
     credit: Arc<SessionCredit>,
+    authenticated: Arc<AtomicBool>,
     upload_ctx: UploadCryptoContext,
     pending_uploads: HashMap<Uuid, PendingUpload>,
     completed_uploads: Vec<tempfile::TempDir>,
@@ -174,6 +177,10 @@ impl HostRuntime {
 
     pub async fn take_outbound_rx(&self) -> Option<mpsc::Receiver<WireFrame>> {
         self.outbound_rx.lock().await.take()
+    }
+
+    pub async fn restore_outbound_rx(&self, rx: mpsc::Receiver<WireFrame>) {
+        *self.outbound_rx.lock().await = Some(rx);
     }
 
     pub async fn handle_frame(self: &Arc<Self>, frame: WireFrame) {
@@ -367,10 +374,12 @@ impl HostRuntime {
 
         let (e2ee_sender, e2ee_receiver, upload_ctx) = e2ee.split();
         let credit = Arc::new(SessionCredit::new(INITIAL_PTY_WINDOW_BYTES));
+        let authenticated = Arc::new(AtomicBool::new(!self.require_passkey));
         let (client_frame_tx, client_frame_rx) = mpsc::channel(64);
 
         let runtime_clone = self.clone();
         let credit_clone = credit.clone();
+        let authenticated_clone = authenticated.clone();
         let sender_task = tokio::spawn(async move {
             runtime_clone
                 .run_session_loop(
@@ -380,6 +389,7 @@ impl HostRuntime {
                     e2ee_sender,
                     e2ee_receiver,
                     pending_auth,
+                    authenticated_clone,
                     credit_clone,
                     client_frame_rx,
                 )
@@ -392,6 +402,7 @@ impl HostRuntime {
                 sender_task,
                 client_frame_tx,
                 credit,
+                authenticated,
                 upload_ctx,
                 pending_uploads: HashMap::new(),
                 completed_uploads: Vec::new(),
@@ -421,6 +432,7 @@ impl HostRuntime {
         mut e2ee_sender: E2eeSender,
         mut e2ee_receiver: E2eeReceiver,
         mut pending_auth: Option<PasskeyAuthentication>,
+        authenticated: Arc<AtomicBool>,
         credit: Arc<SessionCredit>,
         mut client_frame_rx: mpsc::Receiver<Vec<u8>>,
     ) {
@@ -444,10 +456,12 @@ impl HostRuntime {
                 _ => false,
             };
             if !authed {
-                self.close_session(session_id, Some("passkey_verification_failed"))
+                self.remove_session_only(session_id).await;
+                self.send_session_closed(session_id, "passkey_verification_failed")
                     .await;
                 return;
             }
+            authenticated.store(true, Ordering::Release);
         }
 
         let mut pty = match terminal::spawn_shell_sized(cols, rows) {
@@ -457,7 +471,8 @@ impl HostRuntime {
                 let _ = self
                     .send_encrypted_error(session_id, &mut e2ee_sender, "pty_spawn_failed")
                     .await;
-                self.close_session(session_id, Some("pty_spawn_failed")).await;
+                self.remove_session_only(session_id).await;
+                self.send_session_closed(session_id, "pty_spawn_failed").await;
                 return;
             }
         };
@@ -653,12 +668,17 @@ impl HostRuntime {
         Ok(())
     }
 
+    async fn remove_session_only(&self, session_id: Uuid) {
+        if let Some(session) = self.sessions.lock().await.remove(&session_id) {
+            drop(session.pending_uploads);
+            drop(session.completed_uploads);
+        }
+    }
+
     pub async fn close_session(&self, session_id: Uuid, reason: Option<&str>) {
         let removed = self.sessions.lock().await.remove(&session_id);
         if let Some(session) = removed {
-            session.sender_task.abort();
-            drop(session.pending_uploads);
-            drop(session.completed_uploads);
+            Self::shutdown_session_runtime(session).await;
         }
         if let Some(reason) = reason {
             self.send_session_closed(session_id, reason).await;
@@ -669,9 +689,19 @@ impl HostRuntime {
         let removed: Vec<(Uuid, SessionRuntime)> =
             self.sessions.lock().await.drain().collect();
         for (_id, session) in removed {
+            Self::shutdown_session_runtime(session).await;
+        }
+    }
+
+    async fn shutdown_session_runtime(mut session: SessionRuntime) {
+        drop(session.client_frame_tx);
+        drop(session.pending_uploads);
+        drop(session.completed_uploads);
+        if timeout(Duration::from_secs(2), &mut session.sender_task)
+            .await
+            .is_err()
+        {
             session.sender_task.abort();
-            drop(session.pending_uploads);
-            drop(session.completed_uploads);
         }
     }
 
@@ -696,6 +726,18 @@ impl HostRuntime {
                     .await;
                 return;
             };
+            if !session.authenticated.load(Ordering::Acquire) {
+                drop(sessions);
+                self.send_upload_ack(
+                    session_id,
+                    upload_id,
+                    None,
+                    false,
+                    Some("session_not_authenticated"),
+                )
+                .await;
+                return;
+            }
             if session.pending_uploads.len() + session.completed_uploads.len()
                 >= MAX_UPLOADS_PER_SESSION
                 || session.pending_uploads.contains_key(&upload_id)
