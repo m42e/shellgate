@@ -100,6 +100,7 @@ fn login_shell() -> String {
     }
 }
 
+#[cfg(test)]
 fn spawn(command: CommandBuilder) -> io::Result<PtyProcess> {
     spawn_sized(command, 120, 36)
 }

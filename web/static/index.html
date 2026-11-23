@@ -15,9 +15,9 @@
     <main id="auth-view" class="auth-view" aria-live="polite">
       <section class="auth-card">
         <div class="brand-mark" aria-hidden="true">&gt;_</div>
-        <p class="eyebrow">LOCAL SHELL ACCESS</p>
+        <p class="eyebrow">MULTI-HOST SHELL ACCESS</p>
         <h1>Shellgate</h1>
-        <p class="lede">A real terminal in your browser, protected by a passkey.</p>
+        <p class="lede">Real terminals across your hosts, protected by passkeys and end-to-end encryption.</p>
 
         <div id="setup-panel" hidden>
           <label for="bootstrap-code">One-time setup code</label>
@@ -32,24 +32,78 @@
         </div>
         <p id="auth-error" class="error" role="alert" hidden></p>
       </section>
-      <p class="local-note"><span class="status-dot"></span> Protected by WebAuthn · single host · no external scripts</p>
+      <p class="local-note"><span class="status-dot"></span> Protected by WebAuthn · E2EE browser-to-host · no external scripts</p>
     </main>
 
     <main id="terminal-shell" class="terminal-shell" hidden>
       <header class="toolbar">
-        <div class="toolbar-brand"><span class="brand-mark small" aria-hidden="true">&gt;_</span><span>Shellgate</span></div>
-        <div class="toolbar-center"><span class="status-dot"></span><span>Connected to local shell</span></div>
+        <div class="toolbar-left">
+          <div class="toolbar-brand"><span class="brand-mark small" aria-hidden="true">&gt;_</span><span>Shellgate</span></div>
+          <div id="tabs-bar" class="tabs-bar" role="tablist" aria-label="Terminal sessions"></div>
+          <div class="host-picker">
+            <select id="host-select" class="toolbar-select" aria-label="Select host"></select>
+            <button id="new-tab-button" class="toolbar-button" title="Open new terminal tab on selected host">+ Tab</button>
+          </div>
+        </div>
+        <div id="toolbar-host-info" class="toolbar-center">
+          <span class="status-dot" id="toolbar-dot"></span>
+          <span id="toolbar-host-label">No active session</span>
+        </div>
         <div class="toolbar-actions">
+          <button id="hosts-button" class="toolbar-button" title="Manage enrolled hosts">Hosts</button>
           <button id="add-passkey" class="toolbar-button" title="Add another passkey (requires a recent sign-in)">Add passkey</button>
           <button id="fullscreen-button" class="toolbar-button icon-button" title="Toggle fullscreen">⛶<span class="sr-only">Toggle fullscreen</span></button>
-          <button id="logout-button" class="toolbar-button" title="Sign out">Sign out</button>
+          <button id="logout-button" class="toolbar-button" title="Sign out of this browser">Sign out</button>
+          <button id="logout-all-button" class="toolbar-button danger-button" title="Sign out all active browser sessions">Sign out all</button>
         </div>
       </header>
       <section id="terminal-container" class="terminal-container" aria-label="Shell terminal"></section>
       <div id="terminal-status" class="terminal-status" hidden></div>
       <div id="browser-open-notice" class="browser-open-notice" role="status" aria-live="polite" hidden></div>
       <div id="upload-status" role="status" aria-live="polite" hidden></div>
-      <div class="terminal-help">Drop files to upload · Ctrl+C interrupts · Ctrl+Shift+C copies · Ctrl+Shift+V pastes · Ctrl+Shift+F fullscreen</div>
+      <div class="terminal-help">Drop files to upload (E2EE) · Ctrl+C interrupts · Ctrl+Shift+C copies · Ctrl+Shift+V pastes · Ctrl+Shift+F fullscreen</div>
     </main>
+
+    <div id="hosts-modal" class="modal-backdrop" hidden>
+      <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="hosts-modal-title">
+        <header class="modal-header">
+          <div>
+            <h2 id="hosts-modal-title">Hosts &amp; Agent Enrollment</h2>
+            <p class="modal-subtitle">Agents connect outbound over TLS and verify session E2EE with pinned P-256 keys.</p>
+          </div>
+          <button id="hosts-close-button" class="toolbar-button">Close</button>
+        </header>
+
+        <div id="hosts-modal-alert" class="modal-alert" role="alert" hidden></div>
+
+        <div class="modal-section">
+          <div class="section-row">
+            <h3>Enrolled Hosts</h3>
+            <button id="hosts-refresh-button" class="toolbar-button">Refresh</button>
+          </div>
+          <div id="hosts-list" class="hosts-list"></div>
+        </div>
+
+        <form id="enroll-form" class="modal-section enroll-form">
+          <h3>Enroll Remote Host</h3>
+          <div class="enroll-fields">
+            <div>
+              <label for="enroll-name">Host name</label>
+              <input id="enroll-name" type="text" placeholder="prod-web-1" autocomplete="off" spellcheck="false" />
+            </div>
+            <label class="checkbox-label">
+              <input id="enroll-require-passkey" type="checkbox" checked />
+              <span>Require agent-verified passkey tap per PTY</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="enroll-require-fresh" type="checkbox" />
+              <span>Require recent Hub sign-in (&le;5m)</span>
+            </label>
+            <button type="submit" class="primary-button compact-button">Generate join token</button>
+          </div>
+          <div id="enroll-output" class="enroll-output" hidden></div>
+        </form>
+      </section>
+    </div>
   </body>
 </html>

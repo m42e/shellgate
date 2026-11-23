@@ -4,6 +4,7 @@ const ASSETS: &[&str] = &[
     "index.html",
     "app.js",
     "webauthn.js",
+    "e2ee.js",
     "style.css",
     "vendor/xterm.js",
     "vendor/xterm.css",

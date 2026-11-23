@@ -2,7 +2,18 @@ import {
   credentialToJSON,
   decodeCreationOptions,
   decodeRequestOptions,
+  utf8Bytes,
 } from '/webauthn.js';
+import {
+  PTY_PLAIN_ERROR,
+  PTY_PLAIN_OPEN_URL,
+  PTY_PLAIN_OUTPUT,
+  PTY_PLAIN_READY,
+  UPLOAD_CHUNK_PLAIN_BYTES,
+  createEphemeralClientKey,
+  establishClientE2eeSession,
+  validateAndQuoteUploadPath,
+} from '/e2ee.js';
 
 const authView = document.querySelector('#auth-view');
 const setupPanel = document.querySelector('#setup-panel');
@@ -12,30 +23,55 @@ const terminalShell = document.querySelector('#terminal-shell');
 const terminalContainer = document.querySelector('#terminal-container');
 const terminalStatus = document.querySelector('#terminal-status');
 const browserOpenNotice = document.querySelector('#browser-open-notice');
+const uploadStatus = document.querySelector('#upload-status');
+const tabsBar = document.querySelector('#tabs-bar');
+const hostSelect = document.querySelector('#host-select');
+const toolbarHostLabel = document.querySelector('#toolbar-host-label');
+const toolbarDot = document.querySelector('#toolbar-dot');
+
+const hostsModal = document.querySelector('#hosts-modal');
+const hostsModalAlert = document.querySelector('#hosts-modal-alert');
+const hostsList = document.querySelector('#hosts-list');
+const enrollForm = document.querySelector('#enroll-form');
+const enrollOutput = document.querySelector('#enroll-output');
+
 const RECONNECT_INITIAL_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30_000;
-let terminal;
-let fitAddon;
-let socket;
-let resizeObserver;
-let reconnectTimer;
-let browserOpenNoticeTimer;
-let reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
-let returningToLogin = false;
+const MAX_URL_NOTICES_PER_WINDOW = 5;
 
-async function api(path, { method = 'GET', body, signal } = {}) {
+const decoder = new TextDecoder();
+
+let hosts = [];
+const tabs = new Map();
+const seenHostKeys = new Map();
+let activeTabId = null;
+let tabCounter = 0;
+let browserOpenNoticeTimer;
+let returningToLogin = false;
+let uploading = false;
+
+async function api(path, { method = 'GET', body, rawBody, headers, signal } = {}) {
+  const reqHeaders = { ...(headers || {}) };
+  let payload;
+  if (rawBody !== undefined) {
+    payload = rawBody;
+  } else if (body !== undefined) {
+    reqHeaders['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
   const response = await fetch(path, {
     method,
     credentials: 'same-origin',
     cache: 'no-store',
-    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: reqHeaders,
+    body: payload,
     signal,
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = new Error(data.error || `Request failed (${response.status})`);
     error.status = response.status;
+    error.code = data.error;
     throw error;
   }
   return data;
@@ -54,10 +90,10 @@ async function refreshAuthView({ resumeSession = false } = {}) {
     if (resumeSession && status.initialized) {
       try {
         await api('/api/session');
-        await openTerminal();
+        await openWorkspace();
         return;
       } catch {
-        // No active session; fall through to the passkey login panel.
+        // No active session; fall through to passkey login panel.
       }
     }
     setupPanel.hidden = status.initialized;
@@ -87,7 +123,7 @@ async function registerPasskey(startPath, finishPath, body = {}) {
   });
 }
 
-async function signIn() {
+async function performPasskeyAssertion() {
   const challenge = await api('/api/auth/start', { method: 'POST' });
   const credential = await navigator.credentials.get({
     publicKey: decodeRequestOptions(challenge.options),
@@ -100,12 +136,57 @@ async function signIn() {
       credential: credentialToJSON(credential),
     },
   });
-  await openTerminal();
 }
 
-function initializeTerminal() {
-  if (terminal) return;
-  terminal = new window.Terminal({
+async function signIn() {
+  await performPasskeyAssertion();
+  await openWorkspace();
+}
+
+async function withFreshAuthRetry(fn) {
+  try {
+    return await fn();
+  } catch (error) {
+    if (error.status === 401 && error.code === 'recent_passkey_sign_in_required') {
+      await performPasskeyAssertion();
+      return fn();
+    }
+    throw error;
+  }
+}
+
+async function refreshHosts() {
+  const data = await api('/api/hosts');
+  hosts = data.hosts || [];
+  renderHostSelect();
+  if (!hostsModal.hidden) renderHostsModal();
+}
+
+function renderHostSelect() {
+  const current = hostSelect.value;
+  hostSelect.replaceChildren();
+  for (const host of hosts) {
+    const opt = document.createElement('option');
+    opt.value = host.id;
+    opt.textContent = host.online ? host.name : `${host.name} (offline)`;
+    opt.disabled = !host.online;
+    hostSelect.appendChild(opt);
+  }
+  if (hosts.some(h => h.id === current && h.online)) {
+    hostSelect.value = current;
+  } else {
+    const firstOnline = hosts.find(h => h.online);
+    if (firstOnline) hostSelect.value = firstOnline.id;
+  }
+}
+
+function createTabTerminal(tab) {
+  const pane = document.createElement('div');
+  pane.className = 'terminal-pane';
+  pane.hidden = true;
+  terminalContainer.appendChild(pane);
+
+  const terminal = new window.Terminal({
     allowProposedApi: true,
     allowTransparency: false,
     convertEol: false,
@@ -126,10 +207,10 @@ function initializeTerminal() {
       brightCyan: '#a5f3fc', brightWhite: '#ffffff',
     },
   });
-  fitAddon = new window.FitAddon.FitAddon();
+  const fitAddon = new window.FitAddon.FitAddon();
   terminal.loadAddon(fitAddon);
-  terminal.open(terminalContainer);
-  terminal.parser.registerOscHandler(777, handleBrowserOpen);
+  terminal.open(pane);
+  terminal.parser.registerOscHandler(777, payload => handleOscBrowserOpen(tab, payload));
   terminal.attachCustomKeyEventHandler(event => {
     if (event.type !== 'keydown') return true;
     const modifier = event.ctrlKey || event.metaKey;
@@ -148,186 +229,307 @@ function initializeTerminal() {
     }
     return true;
   });
-  resizeObserver = new ResizeObserver(() => fitTerminal());
-  resizeObserver.observe(terminalContainer);
-  window.addEventListener('resize', fitTerminal);
-  terminal.onData(data => send({ type: 'input', data }));
-  terminal.onResize(({ cols, rows }) => send({ type: 'resize', cols, rows }));
+  const resizeObserver = new ResizeObserver(() => fitTab(tab));
+  resizeObserver.observe(pane);
+
+  terminal.onData(data => enqueueSend(tab, () => tab.e2ee?.encryptInput(data)));
+  terminal.onResize(({ cols, rows }) => enqueueSend(tab, () => tab.e2ee?.encryptResize(cols, rows)));
+
+  tab.pane = pane;
+  tab.terminal = terminal;
+  tab.fitAddon = fitAddon;
+  tab.resizeObserver = resizeObserver;
 }
 
-let uploading = false;
-const uploadStatus = document.querySelector('#upload-status');
-
-// Prevent the browser from navigating to dropped files, including outside the terminal.
-window.addEventListener('dragover', event => {
-  if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
-});
-window.addEventListener('drop', event => {
-  if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
-});
-terminalShell.addEventListener('dragover', event => {
-  if (!event.dataTransfer?.types.includes('Files')) return;
-  event.preventDefault();
-  event.dataTransfer.dropEffect = uploading ? 'none' : 'copy';
-});
-terminalShell.addEventListener('drop', async event => {
-  const files = Array.from(event.dataTransfer?.files || []);
-  if (!files.length) return;
-  event.preventDefault();
-  if (uploading) return;
-  const connection = socket;
-  uploadStatus.hidden = false;
-  if (connection?.readyState !== WebSocket.OPEN) {
-    uploadStatus.textContent = 'Connect the terminal before uploading files.';
-    return;
-  }
-  uploading = true;
-  try {
-    if (files.some(file => file.size > 50 * 1024 * 1024)) {
-      throw new Error('Files must be 50 MiB or smaller.');
-    }
-    const paths = [];
-    for (const [index, file] of files.entries()) {
-      uploadStatus.textContent = `Uploading ${index + 1}/${files.length}: ${file.name}…`;
-      const response = await fetch(`/api/upload?name=${encodeURIComponent(file.name)}`, {
-        method: 'POST', credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/octet-stream' }, body: file,
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        if (response.status === 401) await returnToLogin();
-        throw new Error(data.error || 'Upload failed.');
+function enqueueSend(tab, produceEncrypted) {
+  if (!tab.ready || tab.socket?.readyState !== WebSocket.OPEN || !tab.e2ee) return;
+  tab.sendQueue = tab.sendQueue
+    .then(async () => {
+      if (!tab.ready || tab.socket?.readyState !== WebSocket.OPEN || !tab.e2ee) return;
+      const encrypted = await produceEncrypted();
+      if (encrypted && tab.socket?.readyState === WebSocket.OPEN) {
+        tab.socket.send(encrypted);
       }
-      paths.push(data.path);
-    }
-    if (socket !== connection || connection.readyState !== WebSocket.OPEN || terminalShell.hidden) {
-      throw new Error(`Files uploaded, but the terminal disconnected. Paths: ${paths.join(' ')}`);
-    }
-    terminal.paste(paths.map(path => "'" + path.replaceAll("'", "'\\''") + "'").join(' ') + ' ');
-    terminal.focus();
-    uploadStatus.textContent = `Uploaded ${files.length} file(s). Paths pasted into the terminal.`;
-  } catch (error) {
-    uploadStatus.textContent = error.message || 'Upload failed.';
-  } finally {
-    uploading = false;
-  }
-});
-
-function handleBrowserOpen(payload) {
-  const separator = payload.indexOf(';');
-  if (separator < 0 || payload.slice(0, separator) !== 'open-url') return false;
-
-  let destination;
-  try {
-    destination = new URL(payload.slice(separator + 1));
-  } catch {
-    return true;
-  }
-  if (!['http:', 'https:'].includes(destination.protocol) || !destination.hostname) return true;
-
-  openBrowserTab(destination.href);
-  return true;
+    })
+    .catch(() => {});
 }
 
-function openBrowserTab(url) {
-  let destination;
-  try {
-    destination = new URL(url);
-  } catch {
+function openHostTab(host) {
+  tabCounter += 1;
+  const tabId = `tab-${tabCounter}`;
+  const tab = {
+    id: tabId,
+    hostId: host.id,
+    hostName: host.name,
+    fingerprint: host.fingerprint || '',
+    requirePasskey: Boolean(host.requirePasskey),
+    status: 'connecting',
+    ready: false,
+    socket: null,
+    e2ee: null,
+    sessionId: null,
+    reconnectTimer: undefined,
+    reconnectDelayMs: RECONNECT_INITIAL_DELAY_MS,
+    sendQueue: Promise.resolve(),
+    recvQueue: Promise.resolve(),
+    urlNoticeTimestamps: [],
+  };
+  createTabTerminal(tab);
+  tabs.set(tabId, tab);
+  activateTab(tabId);
+  void connectTab(tab);
+}
+
+function activateTab(tabId) {
+  activeTabId = tabId;
+  for (const [id, tab] of tabs.entries()) {
+    const isActive = id === tabId;
+    tab.pane.hidden = !isActive;
+    if (isActive) {
+      requestAnimationFrame(() => {
+        fitTab(tab);
+        tab.terminal.focus();
+      });
+    }
+  }
+  renderTabsBar();
+  updateToolbarStatus();
+}
+
+function closeTab(tabId) {
+  const tab = tabs.get(tabId);
+  if (!tab) return;
+  clearTabReconnect(tab);
+  tab.ready = false;
+  const sock = tab.socket;
+  tab.socket = null;
+  sock?.close(1000, 'Tab closed');
+  tab.resizeObserver?.disconnect();
+  tab.terminal?.dispose();
+  tab.pane?.remove();
+  tabs.delete(tabId);
+
+  if (activeTabId === tabId) {
+    const next = tabs.keys().next().value || null;
+    if (next) {
+      activateTab(next);
+    } else {
+      activeTabId = null;
+      renderTabsBar();
+      updateToolbarStatus();
+    }
+  } else {
+    renderTabsBar();
+  }
+}
+
+function renderTabsBar() {
+  tabsBar.replaceChildren();
+  for (const tab of tabs.values()) {
+    const pill = document.createElement('div');
+    pill.className = `tab-pill${tab.id === activeTabId ? ' active' : ''}`;
+    pill.setAttribute('role', 'tab');
+    pill.setAttribute('aria-selected', tab.id === activeTabId ? 'true' : 'false');
+
+    const dot = document.createElement('span');
+    dot.className = `status-dot${tab.status === 'connected' ? '' : tab.status === 'connecting' ? ' connecting' : ' offline'}`;
+
+    const labelBtn = document.createElement('button');
+    labelBtn.className = 'tab-close';
+    labelBtn.style.color = 'inherit';
+    labelBtn.style.fontSize = '11px';
+    labelBtn.textContent = tab.hostName;
+    labelBtn.addEventListener('click', () => activateTab(tab.id));
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'tab-close';
+    closeBtn.title = `Close ${tab.hostName}`;
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', event => {
+      event.stopPropagation();
+      closeTab(tab.id);
+    });
+
+    pill.append(dot, labelBtn, closeBtn);
+    tabsBar.appendChild(pill);
+  }
+}
+
+function updateToolbarStatus() {
+  const tab = activeTabId ? tabs.get(activeTabId) : null;
+  if (!tab) {
+    toolbarDot.className = 'status-dot offline';
+    toolbarHostLabel.textContent = 'No active session';
+    terminalStatus.hidden = true;
     return;
   }
-  if (!['http:', 'https:'].includes(destination.protocol) || !destination.hostname) return;
+  toolbarDot.className = `status-dot${tab.status === 'connected' ? '' : tab.status === 'connecting' ? ' connecting' : ' offline'}`;
+  const fp = tab.fingerprint ? ` · fp ${tab.fingerprint}` : '';
+  const gate = tab.requirePasskey ? ' · passkey-gated' : '';
+  toolbarHostLabel.textContent = `${tab.hostName} · E2EE${fp}${gate}`;
+  if (tab.statusMessage && tab.id === activeTabId) {
+    terminalStatus.textContent = tab.statusMessage;
+    terminalStatus.hidden = false;
+  } else {
+    terminalStatus.hidden = true;
+  }
+}
+
+function setTabStatus(tab, status, message = '') {
+  tab.status = status;
+  tab.statusMessage = message;
+  renderTabsBar();
+  if (tab.id === activeTabId) updateToolbarStatus();
+}
+
+function fitTab(tab) {
+  if (!tab || tab.pane.hidden || terminalShell.hidden) return;
+  try {
+    tab.fitAddon.fit();
+  } catch {
+    // Fit addon can run before layout is computed.
+  }
+}
+
+function clearTabReconnect(tab) {
+  if (tab.reconnectTimer !== undefined) {
+    window.clearTimeout(tab.reconnectTimer);
+    tab.reconnectTimer = undefined;
+  }
+}
+
+async function connectTab(tab) {
+  if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
+  if (tab.socket && (tab.socket.readyState === WebSocket.OPEN || tab.socket.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  clearTabReconnect(tab);
+  setTabStatus(tab, 'connecting', `Connecting to ${tab.hostName}…`);
 
   try {
-    const tab = window.open('about:blank', '_blank');
-    if (tab) {
-      tab.opener = null;
-      tab.location.replace(destination.href);
-      browserOpenNotice.hidden = true;
+    await withFreshAuthRetry(() => api(`/api/hosts/${encodeURIComponent(tab.hostId)}/preflight`, { method: 'POST' }));
+  } catch (error) {
+    if (error.status === 401) {
+      await returnToLogin();
       return;
     }
-  } catch {
-    // Show a link below if the browser rejects the new tab.
+    setTabStatus(tab, 'disconnected', `${tab.hostName}: ${error.message} (click to retry)`);
+    scheduleTabReconnect(tab);
+    return;
   }
 
-  showBrowserOpenLink(destination.href);
-}
+  if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
+  fitTab(tab);
 
-function showBrowserOpenLink(url) {
-  window.clearTimeout(browserOpenNoticeTimer);
-  const link = document.createElement('a');
-  link.href = url;
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
-  link.textContent = 'Open in a new tab';
-  browserOpenNotice.replaceChildren(
-    document.createTextNode('The browser blocked a new tab. '),
-    link,
-  );
-  browserOpenNotice.hidden = false;
-  browserOpenNoticeTimer = window.setTimeout(() => {
-    browserOpenNotice.hidden = true;
-  }, 15_000);
-}
+  const clientEph = await createEphemeralClientKey();
+  const wsUrl = new URL(`/api/hosts/${encodeURIComponent(tab.hostId)}/terminal`, location.href);
+  wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
 
-function fitTerminal() {
-  if (!terminal || terminalShell.hidden || !fitAddon) return;
-  try {
-    fitAddon.fit();
-  } catch {
-    // The fit add-on can run before the browser has assigned a layout box.
-  }
-}
-
-function connectTerminal() {
-  if (terminalShell.hidden || returningToLogin) return;
-  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
-  clearReconnectTimer();
-  const url = new URL('/api/terminal', location.href);
-  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const connection = new WebSocket(url);
-  socket = connection;
+  const connection = new WebSocket(wsUrl);
   connection.binaryType = 'arraybuffer';
+  tab.socket = connection;
+  tab.ready = false;
+  tab.e2ee = null;
+  tab.sessionId = null;
+  tab.sendQueue = Promise.resolve();
+  tab.recvQueue = Promise.resolve();
+
   connection.addEventListener('open', () => {
-    if (socket !== connection || terminalShell.hidden) {
+    if (tab.socket !== connection || !tabs.has(tab.id)) {
       connection.close();
       return;
     }
-    reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
-    terminalStatus.hidden = true;
-    fitTerminal();
-    sendResize();
-    terminal.focus();
-    terminal.write('\r\n\x1b[90mShellgate PTY connected. Run tmux as usual; your tmux server keeps sessions alive after disconnect.\x1b[0m\r\n\r\n');
+    connection.send(JSON.stringify({
+      clientEphemeralPubkey: clientEph.publicKeyB64,
+      cols: tab.terminal.cols || 80,
+      rows: tab.terminal.rows || 24,
+    }));
   });
+
   connection.addEventListener('message', event => {
-    if (socket !== connection) return;
-    if (typeof event.data === 'string') {
-      let control;
-      try { control = JSON.parse(event.data); } catch {}
-      if (control?.type === 'open-url') {
-        openBrowserTab(control.url);
-        return;
-      }
-      terminal.write(event.data);
-    } else terminal.write(new Uint8Array(event.data));
+    if (tab.socket !== connection || !tabs.has(tab.id)) return;
+    tab.recvQueue = tab.recvQueue
+      .then(() => handleTabWsMessage(tab, connection, clientEph, event.data))
+      .catch(error => {
+        setTabStatus(tab, 'disconnected', `E2EE error on ${tab.hostName}: ${error.message}`);
+        connection.close(1008, 'E2EE verification failed');
+      });
   });
+
   connection.addEventListener('close', () => {
-    if (socket !== connection) return;
-    socket = undefined;
-    void reconnectAfterDisconnect();
+    if (tab.socket !== connection) return;
+    tab.socket = null;
+    tab.ready = false;
+    tab.e2ee = null;
+    tab.sessionId = null;
+    if (tabs.has(tab.id) && !terminalShell.hidden && !returningToLogin) {
+      void reconnectTabAfterDisconnect(tab);
+    }
   });
+
   connection.addEventListener('error', () => {
-    if (socket !== connection || terminalShell.hidden) return;
-    terminalStatus.textContent = 'Connection lost — checking session…';
-    terminalStatus.hidden = false;
+    if (tab.socket !== connection || !tabs.has(tab.id)) return;
+    setTabStatus(tab, 'disconnected', `Connection lost to ${tab.hostName} — checking session…`);
   });
 }
 
-function clearReconnectTimer() {
-  if (reconnectTimer !== undefined) {
-    window.clearTimeout(reconnectTimer);
-    reconnectTimer = undefined;
+async function handleTabWsMessage(tab, connection, clientEph, data) {
+  if (typeof data === 'string') {
+    if (tab.e2ee) throw new Error('Unexpected unencrypted frame after E2EE handshake.');
+    const challenge = JSON.parse(data);
+    if (challenge.type !== 'e2ee-challenge') {
+      throw new Error('Unexpected handshake message.');
+    }
+    const previousKey = seenHostKeys.get(tab.hostId);
+    if (previousKey && previousKey !== challenge.agentPublicKey) {
+      throw new Error('SECURITY WARNING: host identity key changed unexpectedly!');
+    }
+    const e2ee = await establishClientE2eeSession(clientEph, challenge);
+    seenHostKeys.set(tab.hostId, challenge.agentPublicKey);
+
+    tab.e2ee = e2ee;
+    tab.sessionId = challenge.sessionId;
+    tab.fingerprint = e2ee.fingerprint;
+    tab.requirePasskey = Boolean(challenge.requirePasskey);
+    updateToolbarStatus();
+
+    if (challenge.requirePasskey) {
+      setTabStatus(tab, 'connecting', `Tap passkey to authorize ${tab.hostName}…`);
+      const assertion = await navigator.credentials.get({
+        publicKey: decodeRequestOptions(challenge.webauthnOptions),
+      });
+      if (!assertion) throw new Error('Passkey verification cancelled.');
+      const encrypted = await e2ee.encryptWebAuthnAssertion(credentialToJSON(assertion));
+      if (tab.socket !== connection || connection.readyState !== WebSocket.OPEN) return;
+      connection.send(encrypted);
+    }
+    return;
+  }
+
+  if (!tab.e2ee) throw new Error('Received binary frame before E2EE handshake.');
+  const plain = await tab.e2ee.decryptFrame(data);
+  if (!plain.byteLength) throw new Error('Empty decrypted E2EE frame.');
+  const kind = plain[0];
+  const body = plain.subarray(1);
+
+  if (kind === PTY_PLAIN_READY) {
+    tab.ready = true;
+    tab.reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
+    setTabStatus(tab, 'connected', '');
+    fitTab(tab);
+    enqueueSend(tab, () => tab.e2ee?.encryptResize(tab.terminal.cols, tab.terminal.rows));
+    tab.terminal.write(
+      `\r\n\x1b[90mConnected to ${tab.hostName} (E2EE verified · ${tab.fingerprint}). Run tmux as usual on the host.\x1b[0m\r\n\r\n`,
+    );
+  } else if (kind === PTY_PLAIN_OUTPUT) {
+    tab.terminal.write(body);
+  } else if (kind === PTY_PLAIN_OPEN_URL) {
+    showBrowserOpenNotice(tab, decoder.decode(body));
+  } else if (kind === PTY_PLAIN_ERROR) {
+    const err = JSON.parse(decoder.decode(body));
+    setTabStatus(tab, 'disconnected', `${tab.hostName}: ${err.error || 'session error'}`);
+  } else {
+    throw new Error(`Unknown plaintext frame kind ${kind}.`);
   }
 }
 
@@ -348,73 +550,349 @@ async function checkSession() {
   }
 }
 
-async function reconnectAfterDisconnect() {
-  if (terminalShell.hidden || returningToLogin) return;
-  terminalStatus.textContent = 'Connection lost — checking session…';
-  terminalStatus.hidden = false;
-  const sessionActive = await checkSession();
-  if (sessionActive === false || terminalShell.hidden) return;
-  scheduleReconnect();
+async function reconnectTabAfterDisconnect(tab) {
+  if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
+  const active = await checkSession();
+  if (active === false || !tabs.has(tab.id)) return;
+  scheduleTabReconnect(tab);
 }
 
-function scheduleReconnect() {
-  if (reconnectTimer !== undefined || terminalShell.hidden || returningToLogin) return;
-  const delay = reconnectDelayMs;
-  reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_DELAY_MS);
-  terminalStatus.textContent = `Disconnected — retrying in ${Math.ceil(delay / 1000)}s (click to retry now)`;
-  terminalStatus.hidden = false;
-  reconnectTimer = window.setTimeout(async () => {
-    reconnectTimer = undefined;
-    if (terminalShell.hidden || returningToLogin) return;
-    const sessionActive = await checkSession();
-    if (sessionActive === false || terminalShell.hidden) return;
-    connectTerminal();
+function scheduleTabReconnect(tab) {
+  if (tab.reconnectTimer !== undefined || !tabs.has(tab.id) || terminalShell.hidden || returningToLogin) {
+    return;
+  }
+  const delay = tab.reconnectDelayMs;
+  tab.reconnectDelayMs = Math.min(tab.reconnectDelayMs * 2, RECONNECT_MAX_DELAY_MS);
+  setTabStatus(
+    tab,
+    'disconnected',
+    `${tab.hostName} disconnected — retrying in ${Math.ceil(delay / 1000)}s (click to retry)`,
+  );
+  tab.reconnectTimer = window.setTimeout(async () => {
+    tab.reconnectTimer = undefined;
+    if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
+    const active = await checkSession();
+    if (active === false || !tabs.has(tab.id)) return;
+    void connectTab(tab);
   }, delay);
 }
 
-async function retryTerminalNow() {
-  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
-    terminalStatus.hidden = true;
+function handleOscBrowserOpen(tab, payload) {
+  const separator = payload.indexOf(';');
+  if (separator < 0 || payload.slice(0, separator) !== 'open-url') return false;
+  showBrowserOpenNotice(tab, payload.slice(separator + 1));
+  return true;
+}
+
+function showBrowserOpenNotice(tab, rawUrl) {
+  let destination;
+  try {
+    destination = new URL(rawUrl);
+  } catch {
     return;
   }
-  clearReconnectTimer();
-  const sessionActive = await checkSession();
-  if (sessionActive === false || terminalShell.hidden) return;
-  reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
-  terminalStatus.hidden = true;
-  connectTerminal();
-}
+  if (!['http:', 'https:'].includes(destination.protocol) || !destination.hostname) return;
 
-async function returnToLogin() {
-  if (returningToLogin) return;
-  returningToLogin = true;
-  clearReconnectTimer();
-  terminalShell.hidden = true;
-  authView.hidden = false;
-  const expiredSocket = socket;
-  socket = undefined;
-  expiredSocket?.close(1000, 'Session expired');
-  terminal?.reset();
-  try {
-    await api('/api/logout', { method: 'POST', body: {} });
-  } catch {
-    // The session is already invalid; keep the login view available if logout cannot reach the server.
+  const now = Date.now();
+  tab.urlNoticeTimestamps = tab.urlNoticeTimestamps.filter(ts => now - ts < 10_000);
+  if (tab.urlNoticeTimestamps.length >= MAX_URL_NOTICES_PER_WINDOW) {
+    return;
   }
-  authError.textContent = 'Your session expired. Sign in again.';
-  authError.hidden = false;
-  await refreshAuthView();
-  returningToLogin = false;
+  tab.urlNoticeTimestamps.push(now);
+
+  window.clearTimeout(browserOpenNoticeTimer);
+  const link = document.createElement('a');
+  link.href = destination.href;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.textContent = 'Open in new tab';
+  link.addEventListener('click', () => {
+    browserOpenNotice.hidden = true;
+  });
+
+  const dismiss = document.createElement('button');
+  dismiss.className = 'toolbar-button';
+  dismiss.textContent = 'Dismiss';
+  dismiss.addEventListener('click', () => {
+    browserOpenNotice.hidden = true;
+  });
+
+  browserOpenNotice.replaceChildren(
+    document.createTextNode(`[${tab.hostName}] requested to open ${destination.href} `),
+    link,
+    dismiss,
+  );
+  browserOpenNotice.hidden = false;
+  browserOpenNoticeTimer = window.setTimeout(() => {
+    browserOpenNotice.hidden = true;
+  }, 20_000);
 }
 
-function send(value) {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value));
+// Drag-and-drop chunked E2EE uploads to the active tab's host.
+window.addEventListener('dragover', event => {
+  if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+});
+window.addEventListener('drop', event => {
+  if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+});
+terminalShell.addEventListener('dragover', event => {
+  if (!event.dataTransfer?.types.includes('Files')) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = uploading ? 'none' : 'copy';
+});
+terminalShell.addEventListener('drop', async event => {
+  const files = Array.from(event.dataTransfer?.files || []);
+  if (!files.length) return;
+  event.preventDefault();
+  if (uploading) return;
+
+  const tab = activeTabId ? tabs.get(activeTabId) : null;
+  uploadStatus.hidden = false;
+  if (!tab || !tab.ready || !tab.e2ee || !tab.sessionId || tab.socket?.readyState !== WebSocket.OPEN) {
+    uploadStatus.textContent = 'Connect a host terminal before uploading files.';
+    return;
+  }
+
+  const targetSessionId = tab.sessionId;
+  const targetHostId = tab.hostId;
+  const targetE2ee = tab.e2ee;
+  uploading = true;
+
+  try {
+    if (files.some(file => file.size > 50 * 1024 * 1024)) {
+      throw new Error('Files must be 50 MiB or smaller.');
+    }
+    const quotedPaths = [];
+    for (const [index, file] of files.entries()) {
+      const uploadId = crypto.randomUUID();
+      const uploadCipher = await targetE2ee.createUploadCipher(uploadId);
+      const metaBytes = utf8Bytes(JSON.stringify({ name: file.name, size: file.size }));
+      const encryptedMeta = Array.from(await uploadCipher.sealClientRecord(0, metaBytes));
+
+      uploadStatus.textContent = `Encrypting & uploading ${index + 1}/${files.length} to ${tab.hostName}: ${file.name}…`;
+      await api(`/api/hosts/${encodeURIComponent(targetHostId)}/upload/start`, {
+        method: 'POST',
+        body: {
+          sessionId: targetSessionId,
+          uploadId,
+          totalBytes: file.size,
+          encryptedMeta,
+        },
+      });
+
+      let offset = 0;
+      let seq = 1;
+      while (offset < file.size) {
+        const slice = file.slice(offset, offset + UPLOAD_CHUNK_PLAIN_BYTES);
+        const plainChunk = new Uint8Array(await slice.arrayBuffer());
+        const encryptedChunk = await uploadCipher.sealClientRecord(seq, plainChunk);
+        await api(
+          `/api/hosts/${encodeURIComponent(targetHostId)}/upload/chunk?sessionId=${encodeURIComponent(targetSessionId)}&uploadId=${encodeURIComponent(uploadId)}&seq=${seq}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            rawBody: encryptedChunk,
+          },
+        );
+        offset += plainChunk.byteLength;
+        seq += 1;
+        const pct = Math.min(100, Math.round((offset / file.size) * 100));
+        uploadStatus.textContent = `Uploading ${index + 1}/${files.length} to ${tab.hostName}: ${file.name} (${pct}%)`;
+      }
+
+      const finish = await api(`/api/hosts/${encodeURIComponent(targetHostId)}/upload/finish`, {
+        method: 'POST',
+        body: {
+          sessionId: targetSessionId,
+          uploadId,
+        },
+      });
+      const result = await uploadCipher.openAgentResult(new Uint8Array(finish.encryptedResult));
+      quotedPaths.push(validateAndQuoteUploadPath(result.path));
+    }
+
+    if (!tabs.has(tab.id) || tab.sessionId !== targetSessionId || !tab.ready) {
+      throw new Error('Files uploaded, but the target terminal disconnected.');
+    }
+    tab.terminal.paste(`${quotedPaths.join(' ')} `);
+    tab.terminal.focus();
+    uploadStatus.textContent = `Uploaded ${files.length} E2EE file(s) to ${tab.hostName}. Paths pasted into terminal.`;
+  } catch (error) {
+    if (error.status === 401) await returnToLogin();
+    uploadStatus.textContent = error.message || 'Upload failed.';
+  } finally {
+    uploading = false;
+  }
+});
+
+// Host Management Modal
+function renderHostsModal() {
+  hostsList.replaceChildren();
+  if (!hosts.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = 'No hosts available.';
+    hostsList.appendChild(empty);
+    return;
+  }
+
+  for (const host of hosts) {
+    const row = document.createElement('div');
+    row.className = 'host-row';
+
+    const meta = document.createElement('div');
+    meta.className = 'host-meta';
+
+    const title = document.createElement('div');
+    title.className = 'host-title';
+    const dot = document.createElement('span');
+    dot.className = `status-dot${host.online ? '' : ' offline'}`;
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = host.name;
+    title.append(dot, nameSpan);
+    if (host.isLocal) {
+      const b = document.createElement('span');
+      b.className = 'badge';
+      b.textContent = 'local';
+      title.appendChild(b);
+    }
+    if (host.requirePasskey) {
+      const b = document.createElement('span');
+      b.className = 'badge';
+      b.textContent = 'agent passkey';
+      title.appendChild(b);
+    }
+    if (host.requireFreshAuth) {
+      const b = document.createElement('span');
+      b.className = 'badge';
+      b.textContent = 'fresh auth';
+      title.appendChild(b);
+    }
+
+    const sub = document.createElement('div');
+    sub.className = 'host-sub';
+    sub.textContent = `${host.id} · fp ${host.fingerprint}${host.os ? ` · ${host.os}/${host.arch}` : ''}`;
+    meta.append(title, sub);
+
+    const actions = document.createElement('div');
+    actions.className = 'host-actions';
+
+    const connectBtn = document.createElement('button');
+    connectBtn.className = 'toolbar-button';
+    connectBtn.textContent = 'Open tab';
+    connectBtn.disabled = !host.online;
+    connectBtn.addEventListener('click', () => {
+      hostsModal.hidden = true;
+      openHostTab(host);
+    });
+    actions.appendChild(connectBtn);
+
+    if (!host.isLocal) {
+      const freshBtn = document.createElement('button');
+      freshBtn.className = 'toolbar-button';
+      freshBtn.textContent = host.requireFreshAuth ? 'Disable fresh-auth' : 'Require fresh-auth';
+      freshBtn.addEventListener('click', async () => {
+        hostsModalAlert.hidden = true;
+        try {
+          await withFreshAuthRetry(() => api(`/api/hosts/${encodeURIComponent(host.id)}/policy`, {
+            method: 'POST',
+            body: { requireFreshAuth: !host.requireFreshAuth },
+          }));
+          await refreshHosts();
+        } catch (err) {
+          showError(err, hostsModalAlert);
+        }
+      });
+      actions.appendChild(freshBtn);
+
+      const syncBtn = document.createElement('button');
+      syncBtn.className = 'toolbar-button';
+      syncBtn.textContent = 'Sync passkeys';
+      syncBtn.disabled = !host.online;
+      syncBtn.addEventListener('click', async () => {
+        hostsModalAlert.hidden = true;
+        try {
+          const start = await withFreshAuthRetry(() =>
+            api(`/api/hosts/${encodeURIComponent(host.id)}/sync-passkeys/start`, { method: 'POST' }),
+          );
+          const assertion = await navigator.credentials.get({
+            publicKey: decodeRequestOptions(start.options),
+          });
+          if (!assertion) throw new Error('Passkey approval cancelled.');
+          await api(`/api/hosts/${encodeURIComponent(host.id)}/sync-passkeys/finish`, {
+            method: 'POST',
+            body: {
+              requestId: start.requestId,
+              credential: credentialToJSON(assertion),
+            },
+          });
+          hostsModalAlert.textContent = `Passkeys synced to ${host.name}.`;
+          hostsModalAlert.hidden = false;
+        } catch (err) {
+          showError(err, hostsModalAlert);
+        }
+      });
+      actions.appendChild(syncBtn);
+
+      const revokeBtn = document.createElement('button');
+      revokeBtn.className = 'toolbar-button danger-button';
+      revokeBtn.textContent = 'Revoke';
+      revokeBtn.addEventListener('click', async () => {
+        hostsModalAlert.hidden = true;
+        try {
+          await withFreshAuthRetry(() =>
+            api(`/api/hosts/${encodeURIComponent(host.id)}`, { method: 'DELETE' }),
+          );
+          for (const [tid, t] of tabs.entries()) {
+            if (t.hostId === host.id) closeTab(tid);
+          }
+          await refreshHosts();
+        } catch (err) {
+          showError(err, hostsModalAlert);
+        }
+      });
+      actions.appendChild(revokeBtn);
+    }
+
+    row.append(meta, actions);
+    hostsList.appendChild(row);
+  }
 }
 
-function sendResize() {
-  if (terminal) send({ type: 'resize', cols: terminal.cols, rows: terminal.rows });
-}
+enrollForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  hostsModalAlert.hidden = true;
+  enrollOutput.hidden = true;
+  const name = document.querySelector('#enroll-name').value.trim();
+  const requirePasskey = document.querySelector('#enroll-require-passkey').checked;
+  const requireFreshAuth = document.querySelector('#enroll-require-fresh').checked;
+  if (!name) {
+    showError(new Error('Enter a host name.'), hostsModalAlert);
+    return;
+  }
+  try {
+    const res = await withFreshAuthRetry(() =>
+      api('/api/hosts/enrollment', {
+        method: 'POST',
+        body: { name, requirePasskey, requireFreshAuth },
+      }),
+    );
+    const cmd = [
+      `printf '%s\\n' '${res.token}' | shellgate agent join`,
+      `  --hub '${res.hubOrigin}'`,
+      `  --name '${res.name}'`,
+      `  --hub-pubkey '${res.hubPublicKey}'`,
+      requirePasskey ? '  --require-passkey' : null,
+      '  --token-stdin',
+    ].filter(Boolean).join(' \\\n');
+    enrollOutput.textContent = `Token expires in ${Math.round(res.expiresInSeconds / 60)}m (Hub key fp: ${res.hubKeyFingerprint}):\n\n${cmd}\n\nThen run: shellgate agent run`;
+    enrollOutput.hidden = false;
+  } catch (err) {
+    showError(err, hostsModalAlert);
+  }
+});
 
-async function openTerminal() {
+async function openWorkspace() {
   authView.hidden = true;
   terminalShell.hidden = false;
   if (document.fonts?.load) {
@@ -423,17 +901,44 @@ async function openTerminal() {
       document.fonts.load('bold 15px "Hack Nerd Font Mono"'),
     ]).catch(() => {});
   }
-  initializeTerminal();
-  fitTerminal();
-  connectTerminal();
-  terminal.focus();
+  await refreshHosts();
+  if (tabs.size === 0) {
+    const initial = hosts.find(h => h.online);
+    if (initial) openHostTab(initial);
+  }
+}
+
+function closeAllLocalTabs() {
+  for (const id of Array.from(tabs.keys())) {
+    closeTab(id);
+  }
+}
+
+async function returnToLogin() {
+  if (returningToLogin) return;
+  returningToLogin = true;
+  hostsModal.hidden = true;
+  terminalShell.hidden = true;
+  authView.hidden = false;
+  closeAllLocalTabs();
+  try {
+    await api('/api/logout', { method: 'POST', body: {} });
+  } catch {
+    // Session may already be expired.
+  }
+  authError.textContent = 'Your session expired. Sign in again.';
+  authError.hidden = false;
+  await refreshAuthView();
+  returningToLogin = false;
 }
 
 async function toggleFullscreen() {
   try {
     if (document.fullscreenElement) await document.exitFullscreen();
     else await terminalShell.requestFullscreen();
-    requestAnimationFrame(fitTerminal);
+    requestAnimationFrame(() => {
+      if (activeTabId) fitTab(tabs.get(activeTabId));
+    });
   } catch (error) {
     showError(error, terminalStatus);
   }
@@ -445,7 +950,7 @@ document.querySelector('#setup-button').addEventListener('click', async () => {
   if (!bootstrapToken) return showError(new Error('Enter the one-time setup code.'));
   try {
     await registerPasskey('/api/setup/register/start', '/api/setup/register/finish', { bootstrapToken });
-    await openTerminal();
+    await openWorkspace();
   } catch (error) {
     showError(error);
   }
@@ -460,13 +965,44 @@ document.querySelector('#login-button').addEventListener('click', async () => {
   }
 });
 
+document.querySelector('#new-tab-button').addEventListener('click', () => {
+  const host = hosts.find(h => h.id === hostSelect.value && h.online);
+  if (host) openHostTab(host);
+});
+
+document.querySelector('#hosts-button').addEventListener('click', async () => {
+  hostsModalAlert.hidden = true;
+  enrollOutput.hidden = true;
+  hostsModal.hidden = false;
+  try {
+    await refreshHosts();
+  } catch (err) {
+    showError(err, hostsModalAlert);
+  }
+});
+
+document.querySelector('#hosts-refresh-button').addEventListener('click', async () => {
+  hostsModalAlert.hidden = true;
+  try {
+    await refreshHosts();
+  } catch (err) {
+    showError(err, hostsModalAlert);
+  }
+});
+
+document.querySelector('#hosts-close-button').addEventListener('click', () => {
+  hostsModal.hidden = true;
+});
+
 document.querySelector('#add-passkey').addEventListener('click', async () => {
   terminalStatus.hidden = true;
   try {
-    await registerPasskey('/api/passkeys/register/start', '/api/passkeys/register/finish');
-    terminalStatus.textContent = 'Passkey added.';
+    await withFreshAuthRetry(() =>
+      registerPasskey('/api/passkeys/register/start', '/api/passkeys/register/finish'),
+    );
+    terminalStatus.textContent = 'Passkey added (use Hosts -> Sync passkeys for remote agents).';
     terminalStatus.hidden = false;
-    window.setTimeout(() => { terminalStatus.hidden = true; }, 2500);
+    window.setTimeout(() => { terminalStatus.hidden = true; }, 4000);
   } catch (error) {
     terminalStatus.textContent = error.message;
     terminalStatus.hidden = false;
@@ -475,16 +1011,19 @@ document.querySelector('#add-passkey').addEventListener('click', async () => {
 
 document.querySelector('#fullscreen-button').addEventListener('click', toggleFullscreen);
 document.querySelector('#terminal-status').addEventListener('click', () => {
-  void retryTerminalNow();
+  const tab = activeTabId ? tabs.get(activeTabId) : null;
+  if (tab && tab.status !== 'connected') {
+    clearTabReconnect(tab);
+    tab.reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
+    void connectTab(tab);
+  }
 });
+
 document.querySelector('#logout-button').addEventListener('click', async () => {
-  clearReconnectTimer();
+  hostsModal.hidden = true;
   terminalShell.hidden = true;
   authView.hidden = false;
-  const loggedOutSocket = socket;
-  socket = undefined;
-  loggedOutSocket?.close();
-  terminal?.reset();
+  closeAllLocalTabs();
   try {
     await api('/api/logout', { method: 'POST', body: {} });
   } catch (error) {
@@ -494,20 +1033,38 @@ document.querySelector('#logout-button').addEventListener('click', async () => {
   }
 });
 
-document.addEventListener('fullscreenchange', () => requestAnimationFrame(fitTerminal));
-window.addEventListener('beforeunload', () => {
-  clearReconnectTimer();
-  resizeObserver?.disconnect();
+document.querySelector('#logout-all-button').addEventListener('click', async () => {
+  hostsModal.hidden = true;
   terminalShell.hidden = true;
-  const pageSocket = socket;
-  socket = undefined;
-  pageSocket?.close();
+  authView.hidden = false;
+  closeAllLocalTabs();
+  try {
+    await api('/api/logout/all', { method: 'POST', body: {} });
+  } catch (error) {
+    showError(error);
+  } finally {
+    await refreshAuthView();
+  }
+});
+
+window.addEventListener('resize', () => {
+  if (activeTabId) fitTab(tabs.get(activeTabId));
+});
+document.addEventListener('fullscreenchange', () => {
+  requestAnimationFrame(() => {
+    if (activeTabId) fitTab(tabs.get(activeTabId));
+  });
+});
+window.addEventListener('beforeunload', () => {
+  closeAllLocalTabs();
 });
 
 if (!window.isSecureContext) {
-  showError(new Error('Passkeys require HTTPS, or localhost for local access.'));
+  showError(new Error('Passkeys and E2EE require HTTPS, or localhost for local access.'));
 } else if (!window.PublicKeyCredential) {
   showError(new Error('This browser does not support passkeys.'));
+} else if (!window.crypto?.subtle) {
+  showError(new Error('This browser does not support Web Crypto E2EE.'));
 } else {
   await refreshAuthView({ resumeSession: true });
 }

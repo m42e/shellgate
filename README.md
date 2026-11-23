@@ -1,6 +1,8 @@
 # Shellgate
 
-Shellgate is a single-host browser terminal backed by a real PTY. It uses xterm.js for terminal rendering, so interactive programs, full-screen TUIs, terminal escape sequences, and tmux work as they do in a normal terminal. Passkeys protect access.
+Shellgate is a passkey-protected, end-to-end encrypted multi-host browser terminal backed by real PTYs. It uses xterm.js for terminal rendering, so interactive programs, full-screen TUIs, terminal escape sequences, and `tmux` work as they do in a normal terminal.
+
+It runs as a **Hub** (with optional local shell access) and lightweight **Agents** on remote hosts that connect outbound over TLS/WebSockets with pinned cryptographic identities and browser-to-host E2EE.
 
 ## Build
 
@@ -14,9 +16,9 @@ cargo test
 cargo build --release
 ```
 
-The resulting `target/release/shellgate` serves all assets from the executable. Node.js and npm are needed only when building or changing the frontend.
+The resulting `target/release/shellgate` serves all assets from the executable (for both Hub and Agent modes). Node.js and npm are needed only when building or changing the frontend.
 
-## Run locally
+## Run locally (Hub + local shell)
 
 ```sh
 ./target/release/shellgate
@@ -24,11 +26,11 @@ The resulting `target/release/shellgate` serves all assets from the executable. 
 
 Shellgate binds to `127.0.0.1:4173` by default and prints a one-time first-passkey setup code to stderr. Open <http://localhost:4173>, enter that code, and create a passkey. The setup code expires after 15 minutes and is accepted only until the first passkey is registered.
 
-The default state file is `$XDG_STATE_HOME/shellgate/state.json`, or `~/.local/state/shellgate/state.json`. Use `--state PATH` to choose another path.
+The default Hub state file is `$XDG_STATE_HOME/shellgate/state.json`, or `~/.local/state/shellgate/state.json`. Use `--state PATH` to choose another path, `--host-name NAME` to label the local host, or `--no-local` to run as a relay Hub without exposing a local shell.
 
 ## Run behind a TLS reverse proxy
 
-For remote access, terminate HTTPS at a trusted reverse proxy and keep Shellgate bound to loopback:
+For remote access, terminate HTTPS at a trusted reverse proxy and keep the Hub bound to loopback:
 
 ```sh
 ./target/release/shellgate \
@@ -36,7 +38,7 @@ For remote access, terminate HTTPS at a trusted reverse proxy and keep Shellgate
   --origin https://terminal.example.com
 ```
 
-Configure the proxy to forward HTTP and WebSocket traffic to `127.0.0.1:4173`, and set the configured origin to the exact public origin. Alternatively, Shellgate can serve TLS itself:
+Configure the proxy to forward HTTP and WebSocket traffic to `127.0.0.1:4173`, and set `--origin` to the exact public origin. Alternatively, Shellgate can serve TLS itself:
 
 ```sh
 ./target/release/shellgate \
@@ -46,16 +48,41 @@ Configure the proxy to forward HTTP and WebSocket traffic to `127.0.0.1:4173`, a
   --tls-key /path/to/privkey.pem
 ```
 
-Non-loopback listeners require TLS. The app does not trust forwarded headers. Do not expose a plain-HTTP listener to a network: browser passkeys require a secure context (localhost is allowed by browsers).
+Non-loopback listeners require TLS. The app does not trust forwarded headers. Do not expose a plain-HTTP listener to a network: browser passkeys and Web Crypto E2EE require a secure context (`localhost` is allowed by browsers).
 
-## Notes
+## Connecting Remote Hosts (`shellgate agent`)
 
-- Authentication challenges are short-lived and single-use. Session cookies are HttpOnly, SameSite=Strict, and Secure when HTTPS is configured.
-- Passkey data is stored with owner-only file and directory permissions on Unix systems. Sessions are in memory and end when the process restarts.
-- Each browser connection receives its own shell PTY. Use `tmux` to keep work running across browser disconnects, then reattach after reconnecting.
-- On Unix, browser requests from the shell use the browser tab running Shellgate: `BROWSER`, `shellgate-open`, `xdg-open`, `gio open`, `sensible-browser`, and `open` route HTTP(S) URLs to a new tab. Shellgate adds temporary opener links at the front of the PTY's `PATH` and a private local socket for each terminal; non-URL requests fall through to the system opener. If the browser blocks a new tab, Shellgate shows a link to open it manually.
-- Fullscreen is available from the toolbar or with Ctrl/Command+Shift+F. Ctrl/Command+Shift+C copies the current selection and Ctrl/Command+Shift+V pastes.
-- The web terminal bundles Hack Nerd Font Mono v3.5.1 for Nerd Font symbol support. Its license and upstream notices are available at `/fonts/LICENSE.md` and `/fonts/README.md`.
-- The terminal retries dropped connections automatically with backoff. If the session expires or is invalidated, Shellgate returns to the passkey login screen.
+Remote hosts connect **outbound** to the Hub over `wss://`, so target hosts behind NAT or firewalls do not need public IPs, open inbound ports, or TLS certificates.
 
-Drop files onto the terminal to upload them to private temporary folders on the Shellgate host and paste their quoted paths (without submitting a command). Multiple files are supported, up to 50 MiB each. Uploaded files remain available until Shellgate exits normally; abrupt termination may leave temporary folders behind.
+1. In the Hub web UI, open **Hosts** (requires a recent passkey sign-in) and generate a single-use enrollment token.
+2. On the target host, run `agent join` (passing the token via stdin or `--token-file` so it does not appear in process arguments):
+
+```sh
+printf '%s\n' '<TOKEN>' | ./shellgate agent join \
+  --hub https://terminal.example.com \
+  --name prod-web-1 \
+  --hub-pubkey '<HUB_PUBLIC_KEY>' \
+  --require-passkey \
+  --token-stdin
+```
+
+Use `--hub-fingerprint sha256:<HEX>` when pinning a self-signed TLS certificate directly, or `--hub-ca /path/to/ca.pem` for a private CA.
+
+3. Start the persistent agent daemon:
+
+```sh
+./shellgate agent run
+```
+
+The default agent state file is `$XDG_STATE_HOME/shellgate/agent.json`, or `~/.local/state/shellgate/agent.json`.
+
+Manage enrolled hosts offline via `shellgate hosts list` and `shellgate hosts revoke <ID_OR_NAME>`, or in the **Hosts** modal (which immediately drops active tunnels on revocation).
+
+## Security Architecture & Notes
+
+- **Passkeys & Sessions:** Authentication challenges are short-lived and single-use. Session cookies are `HttpOnly`, `SameSite=Strict`, and `Secure` when HTTPS is configured. Sessions expire after 12 hours absolute or 2 hours idle (`--session-idle-secs`), and **Sign out all** invalidates every active session and closes all open terminal tunnels.
+- **Browser-to-Host E2EE:** Each terminal tab performs an ephemeral P-256 ECDH handshake signed by the target host's pinned P-256 identity key, deriving directional AES-256-GCM keys with strict sequential frame counters. The Hub relays opaque ciphertext and cannot read PTY output, keystrokes, or uploaded files.
+- **Agent-Verified Passkey Gating (`--require-passkey`):** Agents pin the operator's WebAuthn public keys on join and verify a fresh passkey assertion locally inside the E2EE channel before spawning a PTY. Adding/rotating passkeys on the Hub can be synced to online agents via **Sync passkeys** (authorized by an already-pinned passkey).
+- **Host/Session Isolation:** Every agent connection authenticates mutually via fresh nonces + P-256 signatures against pinned identities, rejects browser `Origin` headers on agent endpoints, scopes multiplexed session IDs strictly per agent connection, and enforces per-session credit flow control.
+- **Browser Openers (`src/opener.rs`):** On Unix, `BROWSER`, `shellgate-open`, `xdg-open`, `gio open`, `sensible-browser`, and `open` forward HTTP(S) URLs over a private socket in `XDG_RUNTIME_DIR` (when safe) or temp dir back to the browser tab as a rate-limited, click-to-open confirmation banner showing the requesting host name (no silent auto-popups).
+- **Encrypted File Uploads:** Drop files (up to 50 MiB) onto a connected terminal tab to stream AES-256-GCM encrypted chunks to the target host's private temp directory. Returned paths are validated against control characters and shell-quoted before pasting; uploaded files are deleted automatically when the terminal session closes.

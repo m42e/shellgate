@@ -212,6 +212,7 @@ impl EphemeralP256 {
         &self.public_key
     }
 
+    #[cfg(test)]
     pub fn public_key_b64(&self) -> String {
         encode_b64(&self.public_key)
     }
@@ -227,6 +228,7 @@ impl EphemeralP256 {
         derive_e2ee_session(self.private_key, client_ephemeral_pub, session_id, salt, true)
     }
 
+    #[cfg(test)]
     pub fn derive_client_session(
         self,
         host_id: Uuid,
@@ -356,6 +358,7 @@ impl E2eeSession {
         (sender, receiver, upload)
     }
 
+    #[cfg(test)]
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
         seal_seq(
             &self.send_key,
@@ -366,6 +369,7 @@ impl E2eeSession {
         )
     }
 
+    #[cfg(test)]
     pub fn decrypt(&mut self, frame: &[u8]) -> Result<Vec<u8>, String> {
         open_seq(
             &self.recv_key,
@@ -376,6 +380,7 @@ impl E2eeSession {
         )
     }
 
+    #[cfg(test)]
     pub fn upload_context(&self) -> UploadCryptoContext {
         UploadCryptoContext {
             session_id: self.session_id,
@@ -457,6 +462,7 @@ pub struct UploadCipher {
 }
 
 impl UploadCipher {
+    #[cfg(test)]
     pub fn seal_client_record(&self, seq: u64, plaintext: &[u8]) -> Result<Vec<u8>, String> {
         seal_upload_record(
             &self.key,
@@ -490,6 +496,7 @@ impl UploadCipher {
         )
     }
 
+    #[cfg(test)]
     pub fn open_agent_result(&self, frame: &[u8]) -> Result<Vec<u8>, String> {
         open_upload_record(
             &self.key,

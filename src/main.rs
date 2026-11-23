@@ -286,6 +286,7 @@ fn build_router(state: SharedState) -> Router {
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/webauthn.js", get(webauthn_js))
+        .route("/e2ee.js", get(e2ee_js))
         .route("/style.css", get(style_css))
         .route(
             "/fonts/HackNerdFontMono-Regular.ttf",
@@ -351,6 +352,12 @@ async fn app_js() -> Response {
 async fn webauthn_js() -> Response {
     asset(
         include_bytes!(concat!(env!("OUT_DIR"), "/static/webauthn.js")),
+        "text/javascript; charset=utf-8",
+    )
+}
+async fn e2ee_js() -> Response {
+    asset(
+        include_bytes!(concat!(env!("OUT_DIR"), "/static/e2ee.js")),
         "text/javascript; charset=utf-8",
     )
 }
@@ -1249,6 +1256,12 @@ mod tests {
             font.headers()[header::CACHE_CONTROL],
             "public, max-age=86400"
         );
+        let e2ee = app
+            .clone()
+            .oneshot(Request::get("/e2ee.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(e2ee.status(), StatusCode::OK);
         let status = app
             .oneshot(Request::get("/api/status").body(Body::empty()).unwrap())
             .await

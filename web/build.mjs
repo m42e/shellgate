@@ -19,7 +19,7 @@ await cp(join(xtermPkg, 'LICENSE'), join(vendorDir, 'LICENSE-xterm.txt'));
 await cp(join(fitPkg, 'LICENSE'), join(vendorDir, 'LICENSE-addon-fit.txt'));
 await cp(join(webDir, 'src/fonts'), fontsDir, { recursive: true });
 
-for (const asset of ['index.html', 'app.js', 'webauthn.js', 'style.css']) {
+for (const asset of ['index.html', 'app.js', 'webauthn.js', 'e2ee.js', 'style.css']) {
   const source = resolve(webDir, 'src', asset);
   const destination = join(staticDir, asset);
   await mkdir(dirname(destination), { recursive: true });
