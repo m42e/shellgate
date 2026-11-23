@@ -24,6 +24,10 @@ const terminalContainer = document.querySelector('#terminal-container');
 const terminalStatus = document.querySelector('#terminal-status');
 const browserOpenNotice = document.querySelector('#browser-open-notice');
 const uploadStatus = document.querySelector('#upload-status');
+const clipboardNotice = document.querySelector('#clipboard-notice');
+const clipboardNoticeMessage = document.querySelector('#clipboard-notice-message');
+const clipboardCopyButton = document.querySelector('#clipboard-copy-button');
+const clipboardDismissButton = document.querySelector('#clipboard-dismiss-button');
 const tabsBar = document.querySelector('#tabs-bar');
 const hostSelect = document.querySelector('#host-select');
 const toolbarHostLabel = document.querySelector('#toolbar-host-label');
@@ -38,6 +42,7 @@ const enrollOutput = document.querySelector('#enroll-output');
 const RECONNECT_INITIAL_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30_000;
 const MAX_URL_NOTICES_PER_WINDOW = 5;
+const MAX_OSC52_BYTES = 1024 * 1024;
 
 const decoder = new TextDecoder();
 
@@ -47,6 +52,9 @@ const seenHostKeys = new Map();
 let activeTabId = null;
 let tabCounter = 0;
 let browserOpenNoticeTimer;
+let clipboardNoticeTimer;
+let clipboardNoticeText = null;
+let clipboardNoticeTabId = null;
 let returningToLogin = false;
 let uploading = false;
 
@@ -211,16 +219,36 @@ function createTabTerminal(tab) {
   terminal.loadAddon(fitAddon);
   terminal.open(pane);
   terminal.parser.registerOscHandler(777, payload => handleOscBrowserOpen(tab, payload));
+  terminal.parser.registerOscHandler(52, payload => handleOscClipboard(tab, payload));
   terminal.attachCustomKeyEventHandler(event => {
     if (event.type !== 'keydown') return true;
-    const modifier = event.ctrlKey || event.metaKey;
-    if (modifier && event.shiftKey && event.code === 'KeyC') {
+    const macCopy = isMacPlatform() && event.metaKey && !event.shiftKey && event.code === 'KeyC';
+    const controlCopy = event.ctrlKey && event.shiftKey && event.code === 'KeyC';
+    if (macCopy || controlCopy) {
+      event.preventDefault();
+      event.stopPropagation();
       const selection = terminal.getSelection();
-      if (selection) navigator.clipboard?.writeText(selection).catch(() => {});
+      const text = selection || tab.pendingClipboardText;
+      if (!text) {
+        showClipboardNotice('Select terminal text or copy text in tmux first.');
+        return false;
+      }
+      void writeClipboardText(text, true).then(() => {
+        if (tab.pendingClipboardText === text) tab.pendingClipboardText = null;
+        showClipboardNotice('Copied to clipboard.', { timeout: 1800 });
+      }).catch(() => {
+        showClipboardNotice('Clipboard access was blocked. Use Copy to retry.', {
+          text,
+          tabId: tab.id,
+        });
+      });
       return false;
     }
+    const modifier = event.ctrlKey || event.metaKey;
     if (modifier && event.shiftKey && event.code === 'KeyV') {
-      navigator.clipboard?.readText().then(text => terminal.paste(text)).catch(() => {});
+      navigator.clipboard?.readText().then(text => terminal.paste(text)).catch(() => {
+        showClipboardNotice('Clipboard access was blocked. Check the browser clipboard permission.');
+      });
       return false;
     }
     if (modifier && event.shiftKey && event.code === 'KeyF') {
@@ -252,6 +280,115 @@ function enqueueSend(tab, produceEncrypted) {
       }
     })
     .catch(() => {});
+}
+
+function isMacPlatform() {
+  return /Mac|iPhone|iPad|iPod/i.test(`${navigator.platform || ''} ${navigator.userAgent || ''}`);
+}
+
+function decodeOsc52Text(encoded) {
+  if (!encoded || encoded.length > Math.ceil(MAX_OSC52_BYTES * 4 / 3) + 4 || encoded === '?') {
+    return null;
+  }
+  const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+  const binary = atob(padded);
+  if (binary.length > MAX_OSC52_BYTES) return null;
+  const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}
+
+function handleOscClipboard(tab, payload) {
+  const separator = payload.indexOf(';');
+  if (separator < 0) return false;
+  const selections = payload.slice(0, separator);
+  if (selections && !selections.includes('c')) return false;
+
+  let text;
+  try {
+    text = decodeOsc52Text(payload.slice(separator + 1));
+  } catch {
+    return true;
+  }
+  if (text === null) return true;
+
+  tab.pendingClipboardText = text;
+  void writeClipboardText(text, false).then(() => {
+    if (tab.pendingClipboardText === text) tab.pendingClipboardText = null;
+    if (tab.id === activeTabId) {
+      showClipboardNotice(`Copied tmux selection from ${tab.hostName}.`, { timeout: 1800 });
+    }
+  }).catch(() => {
+    if (tab.pendingClipboardText === text && tab.id === activeTabId) {
+      showClipboardNotice(`tmux copied the text, but the browser blocked clipboard access. Press ${isMacPlatform() ? '⌘+C' : 'Ctrl+Shift+C'} or click Copy.`, {
+        text,
+        tabId: tab.id,
+      });
+    }
+  });
+  return true;
+}
+
+function writeClipboardText(text, allowLegacyFallback) {
+  let writePromise;
+  try {
+    writePromise = navigator.clipboard?.writeText?.(text);
+  } catch (error) {
+    writePromise = Promise.reject(error);
+  }
+
+  if (!writePromise) {
+    if (allowLegacyFallback && copyWithExecCommand(text)) return Promise.resolve();
+    return Promise.reject(new Error('Clipboard API is unavailable.'));
+  }
+  return Promise.resolve(writePromise).catch(error => {
+    if (allowLegacyFallback && copyWithExecCommand(text)) return;
+    throw error;
+  });
+}
+
+function copyWithExecCommand(text) {
+  const textarea = document.createElement('textarea');
+  const previousFocus = document.activeElement;
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '0';
+  textarea.style.left = '-10000px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.focus({ preventScroll: true });
+  textarea.select();
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch {
+    copied = false;
+  }
+  textarea.remove();
+  if (previousFocus instanceof HTMLElement) previousFocus.focus({ preventScroll: true });
+  return copied;
+}
+
+function showClipboardNotice(message, { text = null, tabId = null, timeout = 0 } = {}) {
+  window.clearTimeout(clipboardNoticeTimer);
+  clipboardNoticeText = text;
+  clipboardNoticeTabId = tabId;
+  clipboardNoticeMessage.textContent = message;
+  clipboardCopyButton.hidden = text === null;
+  clipboardCopyButton.disabled = false;
+  clipboardNotice.hidden = false;
+  clipboardNoticeTimer = timeout
+    ? window.setTimeout(hideClipboardNotice, timeout)
+    : undefined;
+}
+
+function hideClipboardNotice() {
+  window.clearTimeout(clipboardNoticeTimer);
+  clipboardNoticeTimer = undefined;
+  clipboardNotice.hidden = true;
+  clipboardNoticeText = null;
+  clipboardNoticeTabId = null;
 }
 
 function openHostTab(host) {
@@ -1010,6 +1147,21 @@ document.querySelector('#add-passkey').addEventListener('click', async () => {
 });
 
 document.querySelector('#fullscreen-button').addEventListener('click', toggleFullscreen);
+clipboardCopyButton.addEventListener('click', async () => {
+  const text = clipboardNoticeText;
+  if (text === null) return;
+  clipboardCopyButton.disabled = true;
+  try {
+    await writeClipboardText(text, true);
+    const tab = clipboardNoticeTabId ? tabs.get(clipboardNoticeTabId) : null;
+    if (tab?.pendingClipboardText === text) tab.pendingClipboardText = null;
+    showClipboardNotice('Copied to clipboard.', { timeout: 1800 });
+  } catch {
+    clipboardNoticeMessage.textContent = 'Copy was blocked. Check the browser clipboard permission and try again.';
+    clipboardCopyButton.disabled = false;
+  }
+});
+clipboardDismissButton.addEventListener('click', hideClipboardNotice);
 document.querySelector('#terminal-status').addEventListener('click', () => {
   const tab = activeTabId ? tabs.get(activeTabId) : null;
   if (tab && tab.status !== 'connected') {

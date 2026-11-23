@@ -78,6 +78,18 @@ The default agent state file is `$XDG_STATE_HOME/shellgate/agent.json`, or `~/.l
 
 Manage enrolled hosts offline via `shellgate hosts list` and `shellgate hosts revoke <ID_OR_NAME>`, or in the **Hosts** modal (which immediately drops active tunnels on revocation).
 
+## Terminal Clipboard
+
+Shellgate handles OSC 52 clipboard writes, which lets tmux copy-mode yanks reach the browser clipboard. In tmux's default Emacs copy mode, press `Ctrl+B`, `[`, select with `Space` and the movement keys, then press `Enter`. In vi copy mode, use `v` to start the selection and `y` to copy it.
+
+Recent tmux versions default `set-clipboard` to `external`. If it is disabled, enable tmux copy-mode clipboard writes with:
+
+```tmux
+set -s set-clipboard external
+```
+
+Shellgate sets `TERM=xterm-256color`; `tmux info | grep Ms` should show the OSC 52 capability. If the browser blocks an automatic clipboard write, Shellgate shows a **Copy** retry button. You can also copy a terminal selection with `Ctrl+Shift+C` or `⌘+C` on Mac.
+
 ## Security Architecture & Notes
 
 - **Passkeys & Sessions:** Authentication challenges are short-lived and single-use. Session cookies are `HttpOnly`, `SameSite=Strict`, and `Secure` when HTTPS is configured. Sessions expire after 12 hours absolute or 2 hours idle (`--session-idle-secs`), and **Sign out all** invalidates every active session and closes all open terminal tunnels.

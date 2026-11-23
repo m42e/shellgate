@@ -60,8 +60,13 @@
       <section id="terminal-container" class="terminal-container" aria-label="Shell terminal"></section>
       <div id="terminal-status" class="terminal-status" hidden></div>
       <div id="browser-open-notice" class="browser-open-notice" role="status" aria-live="polite" hidden></div>
+      <div id="clipboard-notice" class="clipboard-notice" role="status" aria-live="polite" hidden>
+        <span id="clipboard-notice-message"></span>
+        <button id="clipboard-copy-button" class="toolbar-button" type="button" hidden>Copy</button>
+        <button id="clipboard-dismiss-button" class="toolbar-button" type="button">Dismiss</button>
+      </div>
       <div id="upload-status" role="status" aria-live="polite" hidden></div>
-      <div class="terminal-help">Drop files to upload (E2EE) · Ctrl+C interrupts · Ctrl+Shift+C copies · Ctrl+Shift+V pastes · Ctrl+Shift+F fullscreen</div>
+      <div class="terminal-help">Drop files to upload (E2EE) · Ctrl+C interrupts · Ctrl+Shift+C copies · ⌘+C copies on Mac · Ctrl+Shift+V pastes · Ctrl+Shift+F fullscreen</div>
     </main>
 
     <div id="hosts-modal" class="modal-backdrop" hidden>

@@ -108,6 +108,7 @@ input[type="text"]:focus, .toolbar-select:focus { border-color: #67e8f9; box-sha
 .status-dot.connecting { background: #fde68a; box-shadow: 0 0 8px rgba(253, 230, 138, .4); }
 
 .terminal-shell {
+  position: relative;
   width: 100%;
   height: 100%;
   display: flex;
@@ -214,6 +215,27 @@ input[type="text"]:focus, .toolbar-select:focus { border-color: #67e8f9; box-sha
   box-shadow: 0 12px 30px rgba(0,0,0,.35);
 }
 .browser-open-notice a { color: #93c5fd; text-decoration: underline; }
+.clipboard-notice {
+  position: absolute;
+  z-index: 5;
+  left: 50%;
+  bottom: 43px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border: 1px solid #4a5b6f;
+  border-radius: 8px;
+  background: #1c2936;
+  color: #e2e8f0;
+  font-size: 12px;
+  text-align: center;
+  box-shadow: 0 12px 30px rgba(0,0,0,.3);
+}
 .terminal-help { padding: 7px 16px max(8px, env(safe-area-inset-bottom)); color: #6e7b8d; background: #10141b; font-size: 10px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 #upload-status { padding: 8px 16px; color: #e2e8f0; background: #1c2936; font-size: 12px; overflow-wrap: anywhere; }
