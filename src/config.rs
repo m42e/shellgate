@@ -8,6 +8,7 @@ pub const MAX_SESSION_IDLE_SECS: u64 = 12 * 60 * 60;
 #[derive(Clone, Debug)]
 pub enum CliCommand {
     Hub(Config),
+    Install(Config),
     AgentJoin(AgentJoinConfig),
     AgentRun(AgentRunConfig),
     HostsList { state_file: PathBuf },
@@ -62,6 +63,10 @@ impl CliCommand {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
         let mut iter = args.into_iter().peekable();
         match iter.peek().map(String::as_str) {
+            Some("install") => {
+                iter.next();
+                Ok(Config::parse(iter)?.map(CliCommand::Install))
+            }
             Some("agent") => {
                 iter.next();
                 parse_agent_command(iter)
@@ -472,6 +477,8 @@ fn print_help() {
            shellgate [--listen IP:PORT] [--origin URL] [--state FILE]\n            \
                      [--tls-cert FILE --tls-key FILE] [--host-name NAME]\n            \
                      [--no-local] [--session-idle-secs SECS]\n\n\
+         Install a per-user systemd service:\n  \
+           shellgate install [Hub options]\n\n\
          Agent usage:\n  \
            shellgate agent join --hub URL [--name NAME] [--state FILE]\n                       \
                                 [--token-stdin | --token-file PATH]\n                       \

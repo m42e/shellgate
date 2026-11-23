@@ -5,6 +5,7 @@ mod host_runtime;
 mod hub;
 mod opener;
 mod protocol;
+mod service;
 mod store;
 mod terminal;
 
@@ -210,6 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match command {
         CliCommand::Hub(config) => run_hub(config).await?,
+        CliCommand::Install(config) => service::install_user_service(&config)?,
         CliCommand::AgentJoin(join_cfg) => {
             agent::run_join(join_cfg).await.map_err(io::Error::other)?;
         }
@@ -284,6 +286,7 @@ async fn run_hub(config: Config) -> Result<(), Box<dyn std::error::Error>> {
 fn build_router(state: SharedState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/favicon.svg", get(favicon_svg))
         .route("/app.js", get(app_js))
         .route("/webauthn.js", get(webauthn_js))
         .route("/e2ee.js", get(e2ee_js))
@@ -341,6 +344,12 @@ async fn index() -> Response {
     asset(
         include_bytes!(concat!(env!("OUT_DIR"), "/static/index.html")),
         "text/html; charset=utf-8",
+    )
+}
+async fn favicon_svg() -> Response {
+    cached_asset(
+        include_bytes!(concat!(env!("OUT_DIR"), "/static/favicon.svg")),
+        "image/svg+xml",
     )
 }
 async fn app_js() -> Response {

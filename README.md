@@ -28,6 +28,18 @@ Shellgate binds to `127.0.0.1:4173` by default and prints a one-time first-passk
 
 The default Hub state file is `$XDG_STATE_HOME/shellgate/state.json`, or `~/.local/state/shellgate/state.json`. Use `--state PATH` to choose another path, `--host-name NAME` to label the local host, or `--no-local` to run as a relay Hub without exposing a local shell.
 
+### Install as a systemd user service
+
+From the binary you want the service to run, install and start a service for your current user:
+
+```sh
+./target/release/shellgate install
+```
+
+Pass Hub options after `install` to save them in the service, for example `shellgate install --listen 127.0.0.1:4173 --origin https://terminal.example.com`. The command copies the executable to `~/.local/bin/shellgate`, writes `shellgate.service` under your user systemd configuration directory, and enables and starts it. Re-running the command updates the binary and service configuration, then restarts the service.
+
+Check the service with `systemctl --user status shellgate` and view its logs with `journalctl --user -u shellgate -f`. A systemd user manager must be available when installing. To have it start at boot before you log in, enable lingering for your user through your system's `loginctl` setup.
+
 ## Run behind a TLS reverse proxy
 
 For remote access, terminate HTTPS at a trusted reverse proxy and keep the Hub bound to loopback:
