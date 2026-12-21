@@ -28,9 +28,9 @@ Shellgate binds to `127.0.0.1:4173` by default and prints a one-time first-passk
 
 The default Hub state file is `$XDG_STATE_HOME/shellgate/state.json`, or `~/.local/state/shellgate/state.json`. Use `--state PATH` to choose another path, `--host-name NAME` to label the local host, or `--no-local` to run as a relay Hub without exposing a local shell.
 
-### Install as a systemd user service
+### Install as a systemd service
 
-From the binary you want the service to run, install and start a service for your current user:
+Run the install command as your regular user to install a service for that user:
 
 ```sh
 ./target/release/shellgate install
@@ -38,7 +38,15 @@ From the binary you want the service to run, install and start a service for you
 
 Pass Hub options after `install` to save them in the service, for example `shellgate install --listen 127.0.0.1:4173 --origin https://terminal.example.com`. The command copies the executable to `~/.local/bin/shellgate`, writes `shellgate.service` under your user systemd configuration directory, and enables and starts it. Re-running the command updates the binary and service configuration, then restarts the service.
 
-Check the service with `systemctl --user status shellgate` and view its logs with `journalctl --user -u shellgate -f`. A systemd user manager must be available when installing. To have it start at boot before you log in, enable lingering for your user through your system's `loginctl` setup.
+Check it with `systemctl --user status shellgate` and view logs with `journalctl --user -u shellgate -f`. A systemd user manager must be available when installing. To have it start at boot before you log in, enable lingering for your user through your system's `loginctl` setup.
+
+Run the same command with `sudo` to install it system-wide:
+
+```sh
+sudo ./target/release/shellgate install
+```
+
+The installer asks to create a dedicated `shellgate` system account, then installs `/usr/local/bin/shellgate` and `/etc/systemd/system/shellgate.service`. The service and its browser terminal sessions run as that unprivileged account, with no new privileges, and default state is stored in `/var/lib/shellgate`. For custom `--state`, `--tls-cert`, or `--tls-key` paths, make sure the account can write the state and read the TLS files. Check the service with `systemctl status shellgate` and view logs with `journalctl -u shellgate -f`. If the `shellgate` account already exists, the installer checks that it has no extra group memberships and asks before using it.
 
 ## Run behind a TLS reverse proxy
 

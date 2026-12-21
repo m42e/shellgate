@@ -22,6 +22,7 @@ pub struct Config {
     pub origin_header: String,
     pub rp_id: String,
     pub state_file: PathBuf,
+    pub state_file_explicit: bool,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub host_name: String,
@@ -126,6 +127,7 @@ impl Config {
 
         let listen = SocketAddr::from_str(&listen)
             .map_err(|_| "--listen must be an IP address and port".to_owned())?;
+        let state_file_explicit = state_file.is_some();
         let state_file = match state_file {
             Some(path) => path,
             None => default_state_file("state.json")?,
@@ -184,6 +186,7 @@ impl Config {
             origin_header,
             rp_id,
             state_file,
+            state_file_explicit,
             tls_cert,
             tls_key,
             host_name,
@@ -465,8 +468,13 @@ fn default_state_file(filename: &str) -> Result<PathBuf, String> {
     if let Some(state_home) = std::env::var_os("XDG_STATE_HOME") {
         return Ok(PathBuf::from(state_home).join("shellgate").join(filename));
     }
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| "HOME is unset; provide an explicit --state path".to_owned())?;
+    let home = match std::env::var_os("HOME") {
+        Some(home) => home,
+        None if unsafe { libc::geteuid() } == 0 => {
+            return Ok(PathBuf::from("/var/lib/shellgate").join(filename));
+        }
+        None => return Err("HOME is unset; provide an explicit --state path".to_owned()),
+    };
     Ok(PathBuf::from(home).join(".local/state/shellgate").join(filename))
 }
 
@@ -477,7 +485,7 @@ fn print_help() {
            shellgate [--listen IP:PORT] [--origin URL] [--state FILE]\n            \
                      [--tls-cert FILE --tls-key FILE] [--host-name NAME]\n            \
                      [--no-local] [--session-idle-secs SECS]\n\n\
-         Install a per-user systemd service:\n  \
+         Install a systemd service (system-wide when run as root):\n  \
            shellgate install [Hub options]\n\n\
          Agent usage:\n  \
            shellgate agent join --hub URL [--name NAME] [--state FILE]\n                       \

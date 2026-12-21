@@ -211,7 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match command {
         CliCommand::Hub(config) => run_hub(config).await?,
-        CliCommand::Install(config) => service::install_user_service(&config)?,
+        CliCommand::Install(config) => service::install_service(&config)?,
         CliCommand::AgentJoin(join_cfg) => {
             agent::run_join(join_cfg).await.map_err(io::Error::other)?;
         }
