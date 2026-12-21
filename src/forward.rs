@@ -428,12 +428,12 @@ fn rewrite_location(headers: &mut HeaderMap, upstream: &Url, public: &Url, prefi
         return;
     }
     let tail = &target[url::Position::BeforePath..];
-    let location = if on_public_origin
-        && (target.path() == prefix
-            || target
-                .path()
-                .strip_prefix(prefix)
-                .is_some_and(|path| path.starts_with('/')))
+    // Prefix-aware apps can return a root-relative Location using X-Forwarded-Prefix.
+    let location = if target.path() == prefix
+        || target
+            .path()
+            .strip_prefix(prefix)
+            .is_some_and(|path| path.starts_with('/'))
     {
         tail.to_owned()
     } else {
@@ -460,6 +460,24 @@ mod tests {
         AppState, SESSION_COOKIE, build_router, config::Config, issue_session,
         store::PersistentState,
     };
+
+    #[test]
+    fn redirect_prefix_is_applied_once_at_a_path_boundary() {
+        let upstream = Url::parse("http://127.0.0.1:3000/account/").unwrap();
+        let public = Url::parse("https://hub.example/").unwrap();
+        for (input, expected) in [
+            ("/port/3000/login?next=a#b", "/port/3000/login?next=a#b"),
+            ("/port/30001", "/port/3000/port/30001"),
+            ("../login", "/port/3000/login"),
+            ("https://hub.example/port/3000", "/port/3000"),
+            ("https://external.example/", "https://external.example/"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::LOCATION, input.parse().unwrap());
+            rewrite_location(&mut headers, &upstream, &public, "/port/3000");
+            assert_eq!(headers[header::LOCATION], expected);
+        }
+    }
 
     #[tokio::test]
     async fn port_approval_updates_live_http_and_websocket_routes() {
