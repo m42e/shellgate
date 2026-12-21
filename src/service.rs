@@ -47,16 +47,7 @@ pub fn install_user_service(config: &Config) -> io::Result<()> {
     };
 
     // Check for a working user manager before changing files.
-    let manager = Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .output()
-        .map_err(|error| io::Error::other(format!("run systemctl --user: {error}")))?;
-    if !manager.status.success() {
-        return Err(io::Error::other(format!(
-            "systemd user manager is unavailable: {}",
-            String::from_utf8_lossy(&manager.stderr).trim()
-        )));
-    }
+    check_manager(true)?;
 
     let executable = env::current_exe()?.canonicalize()?;
     let installed_dir = home.join(".local/bin");
@@ -88,13 +79,24 @@ pub fn install_user_service(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
-fn install_system_service(config: &Config) -> io::Result<()> {
-    let manager = systemctl_status(&["show-environment"], false)?;
-    if !manager.success() {
-        return Err(io::Error::other(
-            "system systemd manager is unavailable; cannot install a system service",
-        ));
+fn check_manager(user_scope: bool) -> io::Result<()> {
+    let mut command = Command::new("systemctl");
+    if user_scope {
+        command.arg("--user");
     }
+    let output = command.args(["show", "--property=Version"]).output()?;
+    if !output.status.success() {
+        let scope = if user_scope { "user" } else { "system" };
+        return Err(io::Error::other(format!(
+            "systemd {scope} manager is unavailable: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn install_system_service(config: &Config) -> io::Result<()> {
+    check_manager(false)?;
     ensure_shellgate_account()?;
 
     let executable = env::current_exe()?.canonicalize()?;
