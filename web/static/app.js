@@ -408,6 +408,7 @@ function openHostTab(host) {
     status: 'connecting',
     ready: false,
     hasOpenedPty: false,
+    connecting: false,
     socket: null,
     e2ee: null,
     sessionId: null,
@@ -547,35 +548,35 @@ function clearTabReconnect(tab) {
 
 async function connectTab(tab) {
   if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
-  if (tab.socket && (tab.socket.readyState === WebSocket.OPEN || tab.socket.readyState === WebSocket.CONNECTING)) {
-    return;
-  }
+  if (tab.connecting || (tab.socket && tab.socket.readyState < WebSocket.CLOSING)) return;
   clearTabReconnect(tab);
   setTabStatus(tab, 'connecting', `Connecting to ${tab.hostName}…`);
 
+  tab.connecting = true;
+  let clientEph;
+  let connection;
   try {
     await withFreshAuthRetry(() => api(`/api/hosts/${encodeURIComponent(tab.hostId)}/preflight`, { method: 'POST' }));
+    if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
+    fitTab(tab);
+    clientEph = await createEphemeralClientKey();
+    if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
+
+    const wsUrl = new URL(`/api/hosts/${encodeURIComponent(tab.hostId)}/terminal`, location.href);
+    wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    connection = new WebSocket(wsUrl);
   } catch (error) {
+    if (!tabs.has(tab.id)) return;
     if (error.status === 401) {
       await returnToLogin();
       return;
     }
-    setTabStatus(tab, 'disconnected', `${tab.hostName}: ${error.message} (click to retry)`);
     scheduleTabReconnect(tab);
     return;
+  } finally {
+    tab.connecting = false;
   }
 
-  if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
-  fitTab(tab);
-
-  const clientEph = await createEphemeralClientKey();
-  if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
-  if (tab.socket && tab.socket.readyState < WebSocket.CLOSING) return;
-
-  const wsUrl = new URL(`/api/hosts/${encodeURIComponent(tab.hostId)}/terminal`, location.href);
-  wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-
-  const connection = new WebSocket(wsUrl);
   connection.binaryType = 'arraybuffer';
   tab.socket = connection;
   tab.ready = false;
@@ -716,7 +717,7 @@ async function checkSession() {
 async function reconnectTabAfterDisconnect(tab) {
   if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
   const active = await checkSession();
-  if (active === false || !tabs.has(tab.id)) return;
+  if (active === false || !tabs.has(tab.id) || tab.socket || tab.connecting) return;
   scheduleTabReconnect(tab);
 }
 
