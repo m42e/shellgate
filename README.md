@@ -18,6 +18,18 @@ cargo build --release
 
 The resulting `target/release/shellgate` serves all assets from the executable (for both Hub and Agent modes). Node.js and npm are needed only when building or changing the frontend.
 
+### Drone CI
+
+Drone runs `.drone.jsonnet` on pushes, pull requests, and tags. It rebuilds the frontend before compiling Rust so the executable includes the generated assets. The pipeline runs both test suites and smoke-tests the Linux amd64 release binary with `--help`. The binary stays in the build workspace and is discarded when the pipeline ends.
+
+Use the Drone CLI to validate the pipeline locally.
+
+```sh
+mkdir -p target
+drone jsonnet --stream --format --target target/drone.yml
+drone lint target/drone.yml
+```
+
 ## Run locally (Hub + local shell)
 
 ```sh
