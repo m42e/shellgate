@@ -163,7 +163,7 @@ Sign in to Shellgate, open **Hosts**, and add a trusted app's loopback port unde
 
 Shellgate forwards HTTP and WebSocket traffic and strips the `/port/3000` prefix before sending requests upstream. Apps that generate their own asset, API, or WebSocket URLs need to include `/port/3000/` in browser-facing URLs while serving the upstream routes at `/`. Shellgate supplies `X-Forwarded-Prefix` and keeps same-app redirects under the prefix. Apps that require their own browser cookies are unsupported because the forward strips request cookies and response `Set-Cookie` headers.
 
-Only forward apps you trust with your signed-in Shellgate session. Forwarded pages share Shellgate's browser origin and can make requests to Shellgate as you. Forwarding is local to the Hub machine.
+Only forward apps you trust with your signed-in Shellgate session. Forwarded pages share Shellgate's browser origin and can make requests to Shellgate as you. Forwarding is local to the Hub machine. Shellgate blocks service worker registration on forwarded routes so workers cannot keep serving cached pages after a port is removed.
 
 ## Terminal Clipboard
 

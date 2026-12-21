@@ -170,6 +170,16 @@ async fn forward(State(state): State<SharedState>, mut request: Request) -> Resp
         return api_error(StatusCode::NOT_FOUND, "port_not_forwarded");
     };
     let headers = request.headers();
+    // A worker could keep serving a port from its cache after the approval ends.
+    if headers.contains_key("service-worker")
+        || header_has_token(
+            headers,
+            HeaderName::from_static("sec-fetch-dest"),
+            "serviceworker",
+        )
+    {
+        return api_error(StatusCode::FORBIDDEN, "service_worker_unsupported");
+    }
     let websocket = header_has_token(headers, header::UPGRADE, "websocket")
         && header_has_token(headers, header::CONNECTION, "upgrade");
     let origin_required = websocket || !matches!(*request.method(), Method::GET | Method::HEAD);
@@ -521,7 +531,7 @@ mod tests {
             }
             app.clone().oneshot(builder.body(Body::from(body)).unwrap())
         };
-        let origin = Some("http://localhost:4173");
+        let origin = "http://localhost:4173";
 
         assert_eq!(
             request(Method::GET, &forward_url, false, None, "")
@@ -551,7 +561,7 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            request(Method::PUT, &manage_url, true, origin, "")
+            request(Method::PUT, &manage_url, true, Some(origin), "")
                 .await
                 .unwrap()
                 .status(),
@@ -563,6 +573,24 @@ mod tests {
                 .forward_ports
                 .contains(&NonZeroU16::new(port).unwrap())
         );
+
+        for (name, value) in [
+            ("service-worker", "script"),
+            ("sec-fetch-dest", "serviceworker"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("{forward_url}/worker.js"))
+                        .header(header::COOKIE, &cookie)
+                        .header(name, value)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
 
         let redirect = request(Method::GET, &format!("{forward_url}?x=1"), true, None, "")
             .await
@@ -579,7 +607,7 @@ mod tests {
             .oneshot(
                 Request::post(http_url)
                     .header(header::COOKIE, &cookie)
-                    .header(header::ORIGIN, origin.unwrap())
+                    .header(header::ORIGIN, origin)
                     .header("x-forwarded-for", "spoofed")
                     .body(Body::from("request body"))
                     .unwrap(),
@@ -644,7 +672,7 @@ mod tests {
             .insert(header::COOKIE, cookie.parse().unwrap());
         ws_request
             .headers_mut()
-            .insert(header::ORIGIN, origin.unwrap().parse().unwrap());
+            .insert(header::ORIGIN, origin.parse().unwrap());
         let (mut socket, _) = timeout(Duration::from_secs(5), connect_async(ws_request))
             .await
             .unwrap()
@@ -676,7 +704,7 @@ mod tests {
         assert_eq!(first.unwrap().unwrap().into_data().unwrap(), "event");
 
         assert_eq!(
-            request(Method::DELETE, &manage_url, true, origin, "")
+            request(Method::DELETE, &manage_url, true, Some(origin), "")
                 .await
                 .unwrap()
                 .status(),
