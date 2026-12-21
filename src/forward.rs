@@ -248,7 +248,7 @@ async fn forward(State(state): State<SharedState>, mut request: Request) -> Resp
     let response = tokio::select! {
         biased;
         _ = approval.changed() => return api_error(StatusCode::NOT_FOUND, "port_not_forwarded"),
-        result = timeout(Duration::from_secs(60), send_to_loopback(port, request, upstream_approval)) => {
+        result = timeout(Duration::from_secs(60), send_to_loopback(port, request, upstream_approval, state.clone(), session)) => {
             match result {
                 Ok(Ok(response)) => response,
                 Ok(Err(error)) => {
@@ -309,16 +309,33 @@ async fn send_to_loopback(
     port: NonZeroU16,
     request: Request,
     mut approval: watch::Receiver<()>,
+    state: SharedState,
+    session: [u8; 32],
 ) -> Result<hyper::Response<hyper::body::Incoming>, Box<dyn std::error::Error + Send + Sync>> {
     let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(async move {
         tokio::select! {
             _ = approval.changed() => {}
+            _ = wait_for_session_end(&state, &session) => {}
             _ = connection.with_upgrades() => {}
         }
     });
     Ok(sender.send_request(request).await?)
+}
+
+async fn wait_for_session_end(state: &SharedState, session: &[u8; 32]) {
+    #[cfg(test)]
+    let period = Duration::from_millis(50);
+    #[cfg(not(test))]
+    let period = Duration::from_secs(15);
+    let mut tick = interval(period);
+    loop {
+        tick.tick().await;
+        if !session_is_active(state, session).await {
+            return;
+        }
+    }
 }
 
 async fn relay_websocket(
@@ -338,18 +355,9 @@ async fn relay_websocket(
                 copy_bidirectional(&mut TokioIo::new(browser), &mut TokioIo::new(upstream)).await;
         }
     };
-    let check_session = async {
-        let mut tick = interval(Duration::from_secs(15));
-        loop {
-            tick.tick().await;
-            if !session_is_active(&state, &session).await {
-                break;
-            }
-        }
-    };
     tokio::select! {
         _ = approval.changed() => {}
-        _ = check_session => {}
+        _ = wait_for_session_end(&state, &session) => {}
         _ = relay => {}
     }
 }
@@ -500,7 +508,7 @@ mod tests {
         let (state, _) =
             AppState::new(config, PersistentState::load_or_create(&path).unwrap()).unwrap();
         let cookie = format!("{SESSION_COOKIE}={}", issue_session(&state).await);
-        let app = build_router(state);
+        let app = build_router(state.clone());
         let manage_url = format!("/api/ports/{port}");
         let forward_url = format!("/port/{port}");
         let request = |method, uri: &str, authenticated: bool, origin: Option<&str>, body| {
@@ -589,6 +597,39 @@ mod tests {
             proxied.into_body().collect().await.unwrap().to_bytes(),
             "request body"
         );
+
+        // A second session can end while the approval and first session remain live.
+        let token = issue_session(&state).await;
+        let mut logged_out = app
+            .clone()
+            .oneshot(
+                Request::get(format!("{forward_url}/events"))
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body();
+        assert_eq!(
+            logged_out
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+            "event"
+        );
+        state
+            .sessions
+            .lock()
+            .await
+            .remove(&crate::token_hash(&token));
+        let end = timeout(Duration::from_secs(5), logged_out.frame())
+            .await
+            .unwrap();
+        assert!(end.is_none() || end.unwrap().is_err());
 
         let browser = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = browser.local_addr().unwrap();
