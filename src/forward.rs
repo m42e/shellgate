@@ -721,12 +721,23 @@ mod tests {
             .unwrap();
         assert_eq!(first.unwrap().unwrap().into_data().unwrap(), "event");
 
+        // An older session can revoke a port but cannot reapprove it.
+        for session in state.sessions.lock().await.values_mut() {
+            session.authenticated_at -= crate::FRESH_AUTH_WINDOW + Duration::from_secs(1);
+        }
         assert_eq!(
             request(Method::DELETE, &manage_url, true, Some(origin), "")
                 .await
                 .unwrap()
                 .status(),
             StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            request(Method::PUT, &manage_url, true, Some(origin), "")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
         );
         let after_remove = timeout(Duration::from_secs(5), socket.next())
             .await
