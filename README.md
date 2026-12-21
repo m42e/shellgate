@@ -157,6 +157,14 @@ The default agent state file is `$XDG_STATE_HOME/shellgate/agent.json`, or `~/.l
 
 Manage enrolled hosts offline via `shellgate hosts list` and `shellgate hosts revoke <ID_OR_NAME>`, or in the **Hosts** modal (which immediately drops active tunnels on revocation).
 
+## Forward local web apps
+
+Sign in to Shellgate, open **Hosts**, and add a trusted app's loopback port under **Hub port forwards**. Adding a port requires a recent passkey sign-in. Open the link in the list, for example `https://terminal.example.com/port/3000/` for an app listening on `127.0.0.1:3000` on the Hub machine. Add or remove ports while the Hub is running. Approved ports are saved across restarts, and each request requires a valid Shellgate session.
+
+Shellgate forwards HTTP and WebSocket traffic and strips the `/port/3000` prefix before sending requests upstream. Apps that generate their own asset, API, or WebSocket URLs need to include `/port/3000/` in browser-facing URLs while serving the upstream routes at `/`. Shellgate supplies `X-Forwarded-Prefix` and keeps same-app redirects under the prefix. Apps that require their own browser cookies are unsupported because the forward strips request cookies and response `Set-Cookie` headers.
+
+Only forward apps you trust with your signed-in Shellgate session. Forwarded pages share Shellgate's browser origin and can make requests to Shellgate as you. Forwarding is local to the Hub machine.
+
 ## Terminal Clipboard
 
 Shellgate handles OSC 52 clipboard writes, which lets tmux copy-mode yanks reach the browser clipboard. In tmux's default Emacs copy mode, press `Ctrl+B`, `[`, select with `Space` and the movement keys, then press `Enter`. In vi copy mode, use `v` to start the selection and `y` to copy it.

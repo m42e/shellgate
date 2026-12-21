@@ -1,6 +1,7 @@
 mod agent;
 mod config;
 mod crypto;
+mod forward;
 mod host_runtime;
 mod hub;
 mod opener;
@@ -58,6 +59,7 @@ pub(crate) struct AppState {
     pending_registration: Mutex<HashMap<String, PendingRegistration>>,
     pending_authentication: Mutex<HashMap<String, PendingAuthentication>>,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
+    forward_ports: Mutex<forward::ForwardPorts>,
     pub(crate) hub: Arc<HubRegistry>,
 }
 
@@ -115,6 +117,7 @@ impl AppState {
             Arc::new(Self {
                 config,
                 webauthn,
+                forward_ports: Mutex::new(forward::ForwardPorts::new(&persistent.forward_ports)),
                 persistent: Mutex::new(persistent),
                 bootstrap: Mutex::new(bootstrap),
                 pending_registration: Mutex::new(HashMap::new()),
@@ -314,8 +317,11 @@ fn build_router(state: SharedState) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/logout/all", post(logout_all))
         .merge(hub::routes())
+        .merge(forward::management_routes())
         .layer(axum::extract::DefaultBodyLimit::max(512 * 1024))
         .layer(middleware::from_fn(security_headers))
+        // Forwarded apps supply their own content security policy.
+        .merge(forward::proxy_routes())
         .with_state(state)
 }
 

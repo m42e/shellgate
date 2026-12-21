@@ -51,7 +51,7 @@
           <span id="toolbar-host-label">No active session</span>
         </div>
         <div class="toolbar-actions">
-          <button id="hosts-button" class="toolbar-button" title="Manage enrolled hosts">Hosts</button>
+          <button id="hosts-button" class="toolbar-button" title="Manage hosts and port forwards">Hosts</button>
           <button id="add-passkey" class="toolbar-button" title="Add another passkey (requires a recent sign-in)">Add passkey</button>
           <button id="fullscreen-button" class="toolbar-button icon-button" title="Toggle fullscreen">⛶<span class="sr-only">Toggle fullscreen</span></button>
           <button id="logout-button" class="toolbar-button" title="Sign out of this browser">Sign out</button>
@@ -74,7 +74,7 @@
       <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="hosts-modal-title">
         <header class="modal-header">
           <div>
-            <h2 id="hosts-modal-title">Hosts &amp; Agent Enrollment</h2>
+            <h2 id="hosts-modal-title">Hosts &amp; Port Forwards</h2>
             <p class="modal-subtitle">Agents connect outbound over TLS and verify session E2EE with pinned P-256 keys.</p>
           </div>
           <button id="hosts-close-button" class="toolbar-button">Close</button>
@@ -88,6 +88,20 @@
             <button id="hosts-refresh-button" class="toolbar-button">Refresh</button>
           </div>
           <div id="hosts-list" class="hosts-list"></div>
+        </div>
+
+        <div class="modal-section">
+          <h3>Hub port forwards</h3>
+          <p class="modal-subtitle">Only add trusted apps. They share Shellgate’s browser origin.</p>
+          <form id="forward-form" class="forward-form">
+            <div>
+              <label for="forward-port">Loopback port</label>
+              <input id="forward-port" type="number" min="1" max="65535" placeholder="3000" required />
+            </div>
+            <button type="submit" class="primary-button compact-button">Add forward</button>
+          </form>
+          <div id="forward-alert" class="modal-alert" role="alert" hidden></div>
+          <div id="forward-list" class="hosts-list" aria-live="polite"></div>
         </div>
 
         <form id="enroll-form" class="modal-section enroll-form">

@@ -38,6 +38,10 @@ const hostsModalAlert = document.querySelector('#hosts-modal-alert');
 const hostsList = document.querySelector('#hosts-list');
 const enrollForm = document.querySelector('#enroll-form');
 const enrollOutput = document.querySelector('#enroll-output');
+const forwardForm = document.querySelector('#forward-form');
+const forwardPort = document.querySelector('#forward-port');
+const forwardAlert = document.querySelector('#forward-alert');
+const forwardList = document.querySelector('#forward-list');
 
 const RECONNECT_INITIAL_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30_000;
@@ -1129,15 +1133,73 @@ document.querySelector('#new-tab-button').addEventListener('click', () => {
   if (host) openHostTab(host);
 });
 
+async function refreshForwards() {
+  const { ports } = await api('/api/ports');
+  forwardList.replaceChildren();
+  if (ports.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'modal-subtitle';
+    empty.textContent = 'No ports forwarded.';
+    forwardList.appendChild(empty);
+    return;
+  }
+  for (const port of ports) {
+    const row = document.createElement('div');
+    row.className = 'host-row';
+    const link = document.createElement('a');
+    link.href = `/port/${port}/`;
+    link.textContent = `/port/${port}/`;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'toolbar-button danger-button';
+    remove.textContent = 'Remove';
+    remove.setAttribute('aria-label', `Remove port ${port} forward`);
+    remove.addEventListener('click', async () => {
+      forwardAlert.hidden = true;
+      remove.disabled = true;
+      try {
+        await api(`/api/ports/${port}`, { method: 'DELETE' });
+        await refreshForwards();
+      } catch (error) {
+        showError(error, forwardAlert);
+      } finally {
+        remove.disabled = false;
+      }
+    });
+    row.append(link, remove);
+    forwardList.appendChild(row);
+  }
+}
+
+forwardForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const port = forwardPort.valueAsNumber;
+  const submit = forwardForm.querySelector('button');
+  forwardAlert.hidden = true;
+  forwardPort.disabled = submit.disabled = true;
+  try {
+    await withFreshAuthRetry(() => api(`/api/ports/${port}`, { method: 'PUT' }));
+    forwardForm.reset();
+    await refreshForwards();
+  } catch (error) {
+    showError(error, forwardAlert);
+  } finally {
+    forwardPort.disabled = submit.disabled = false;
+  }
+});
+
 document.querySelector('#hosts-button').addEventListener('click', async () => {
   hostsModalAlert.hidden = true;
+  forwardAlert.hidden = true;
+  forwardList.replaceChildren();
   enrollOutput.hidden = true;
   hostsModal.hidden = false;
-  try {
-    await refreshHosts();
-  } catch (err) {
-    showError(err, hostsModalAlert);
-  }
+  await Promise.all([
+    refreshHosts().catch((error) => showError(error, hostsModalAlert)),
+    refreshForwards().catch((error) => showError(error, forwardAlert)),
+  ]);
 });
 
 document.querySelector('#hosts-refresh-button').addEventListener('click', async () => {
