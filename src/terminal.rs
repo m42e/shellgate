@@ -171,7 +171,7 @@ mod tests {
     fn stop_sends_sighup_before_forcing_kill() {
         let mut command = CommandBuilder::new("/bin/sh");
         command.arg("-c");
-        command.arg("trap 'printf HUP_OK; exit 0' HUP; printf READY; while :; do sleep 1; done");
+        command.arg("trap 'printf HUP_OK; exit 0' HUP; printf READY; read -r line");
         let mut child = spawn(command).unwrap();
         let mut ready = [0u8; 5];
         child.reader.read_exact(&mut ready).unwrap();
