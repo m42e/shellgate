@@ -2431,6 +2431,7 @@ dependencies = [
  "http-body-util",
  "portable-pty",
  "ring",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",

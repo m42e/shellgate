@@ -19,6 +19,34 @@ export const PTY_PLAIN_ERROR = 4;
 
 export const UPLOAD_CHUNK_PLAIN_BYTES = 256 * 1024;
 
+// Hosts refuse input frames over 64 KiB. A UTF-16 unit takes at most three bytes
+// in UTF-8, so this stays below that.
+const MAX_INPUT_LENGTH = 16 * 1024;
+
+/** Splits terminal input into sendable pieces without breaking characters. */
+export function splitInput(data, limit = MAX_INPUT_LENGTH) {
+  const pieces = [];
+  let start = 0;
+  while (start < data.length) {
+    let end = Math.min(start + limit, data.length);
+    const endsInsidePair = end < data.length
+      && isHighSurrogate(data.charCodeAt(end - 1))
+      && isLowSurrogate(data.charCodeAt(end));
+    if (endsInsidePair && end - 1 > start) end -= 1;
+    pieces.push(data.slice(start, end));
+    start = end;
+  }
+  return pieces;
+}
+
+function isHighSurrogate(unit) {
+  return unit >= 0xd800 && unit <= 0xdbff;
+}
+
+function isLowSurrogate(unit) {
+  return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
 export function uuidToBytes(uuid) {
   if (typeof uuid !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid)) {
     throw new TypeError(`Invalid UUID: ${uuid}`);

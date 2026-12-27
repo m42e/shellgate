@@ -4,6 +4,7 @@ import { webcrypto } from 'node:crypto';
 import {
   createEphemeralClientKey,
   establishClientE2eeSession,
+  splitInput,
   validateAndQuoteUploadPath,
 } from '../src/e2ee.js';
 import { encodeBase64Url, utf8Bytes } from '../src/webauthn.js';
@@ -192,4 +193,26 @@ test('validateAndQuoteUploadPath rejects control characters and safely quotes sp
   assert.throws(() => validateAndQuoteUploadPath('/tmp/bad\nrm -rf /'), /control/);
   assert.throws(() => validateAndQuoteUploadPath('/tmp/bad\x1b[201~'), /control/);
   assert.throws(() => validateAndQuoteUploadPath('relative/path.txt'), /non-absolute/);
+});
+
+test('short input is sent as one piece and empty input not at all', () => {
+  assert.deepEqual(splitInput('ls\r'), ['ls\r']);
+  assert.deepEqual(splitInput(''), []);
+});
+
+test('large input is split without losing or reordering anything', () => {
+  const data = Array.from({ length: 30_000 }, (_, index) => `line ${index}\n`).join('');
+  const pieces = splitInput(data);
+  assert.ok(pieces.length > 1);
+  assert.equal(pieces.join(''), data);
+  for (const piece of pieces) {
+    assert.ok(new TextEncoder().encode(piece).length <= 64 * 1024);
+  }
+});
+
+test('characters outside the basic plane are never cut in half', () => {
+  const data = `a${'😀'.repeat(50)}`;
+  const pieces = splitInput(data, 4);
+  assert.equal(pieces.join(''), data);
+  for (const piece of pieces) assert.ok(piece.isWellFormed());
 });

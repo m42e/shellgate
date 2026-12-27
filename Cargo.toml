@@ -32,6 +32,9 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webauthn-rs = "0.6.2"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "termios"] }
+
 [dev-dependencies]
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

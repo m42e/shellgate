@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -38,7 +38,6 @@ pub const MAX_UPLOADS_PER_SESSION: usize = 32;
 pub const MAX_PENDING_PASSKEY_UPDATES: usize = 8;
 const PASSKEY_UPDATE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_PASSKEYS: usize = 8;
-const PTY_READ_CHUNK_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct PinnedPasskeys {
@@ -487,34 +486,11 @@ impl HostRuntime {
         }
 
         let mut browser_requests = pty.browser_requests.take();
-        let reader = std::mem::replace(&mut pty.reader, Box::new(io::empty()));
-        let writer = std::mem::replace(&mut pty.writer, Box::new(io::sink()));
-
-        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
-        let writer_task = tokio::task::spawn_blocking(move || {
-            let mut writer = writer;
-            while let Some(bytes) = input_rx.blocking_recv() {
-                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
-                    break;
-                }
-            }
-        });
-
-        let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(4);
-        let reader_task = tokio::task::spawn_blocking(move || {
-            let mut reader = reader;
-            let mut buffer = [0u8; PTY_READ_CHUNK_BYTES];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(length) => {
-                        if output_tx.blocking_send(buffer[..length].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        let Some(mut output_rx) = pty.take_output() else {
+            self.cleanup_pty_and_close(session_id, pty, Some("pty_output_unavailable"))
+                .await;
+            return;
+        };
 
         let mut close_reason = None;
         loop {
@@ -576,7 +552,10 @@ impl HostRuntime {
                     }
                     match plain[0] {
                         PTY_PLAIN_INPUT if plain.len() - 1 <= 64 * 1024 => {
-                            if input_tx.send(plain[1..].to_vec()).await.is_err() {
+                            // Never waits for the program: a blocked session would
+                            // hold up every other session on this host.
+                            if pty.send_input(&plain[1..]).is_err() {
+                                close_reason = Some("terminal_input_failed");
                                 break;
                             }
                         }
@@ -587,12 +566,7 @@ impl HostRuntime {
                                 close_reason = Some("invalid_resize");
                                 break;
                             }
-                            if pty.master.resize(portable_pty::PtySize {
-                                rows,
-                                cols,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            }).is_err() {
+                            if pty.resize(cols, rows).is_err() {
                                 break;
                             }
                         }
@@ -605,12 +579,9 @@ impl HostRuntime {
             }
         }
 
-        drop(input_tx);
         drop(output_rx);
-        let _ = timeout(Duration::from_secs(1), writer_task).await;
         self.cleanup_pty_and_close(session_id, pty, close_reason)
             .await;
-        let _ = timeout(Duration::from_secs(1), reader_task).await;
     }
 
     async fn cleanup_pty_and_close(
@@ -1626,6 +1597,120 @@ mod tests {
         // Closing the session must delete uploaded temp files on the agent!
         runtime.close_session(session_id, None).await;
         assert!(!uploaded_path.exists());
+    }
+
+    #[cfg(unix)]
+    struct TestClient {
+        id: Uuid,
+        e2ee: crate::crypto::E2eeSession,
+        output: String,
+    }
+
+    #[cfg(unix)]
+    impl TestClient {
+        async fn open(runtime: &Arc<HostRuntime>, frames: &mut mpsc::Receiver<WireFrame>) -> Self {
+            let id = Uuid::new_v4();
+            let ephemeral = EphemeralP256::generate().unwrap();
+            let open = HubToAgentControl::OpenSession {
+                client_ephemeral_pubkey: ephemeral.public_key_b64(),
+                cols: 80,
+                rows: 24,
+            };
+            let frame = WireFrame {
+                kind: FrameKind::ControlJson,
+                session_id: id,
+                payload: serde_json::to_vec(&open).unwrap(),
+            };
+            runtime.handle_frame(frame).await;
+            let (_, AgentToHubControl::SessionChallenge { agent_ephemeral_pubkey, .. }) =
+                next_control(frames).await
+            else {
+                panic!("expected SessionChallenge");
+            };
+            let agent_key = decode_b64(&agent_ephemeral_pubkey).unwrap();
+            let mut e2ee = ephemeral
+                .derive_client_session(runtime.host_id, id, &agent_key)
+                .unwrap();
+            let ready = timeout(Duration::from_secs(5), frames.recv()).await.unwrap().unwrap();
+            assert_eq!(e2ee.decrypt(&ready.payload).unwrap()[0], PTY_PLAIN_READY);
+            Self { id, e2ee, output: String::new() }
+        }
+
+        async fn type_text(&mut self, runtime: &Arc<HostRuntime>, text: &str) {
+            let mut plain = vec![PTY_PLAIN_INPUT];
+            plain.extend_from_slice(text.as_bytes());
+            let frame = WireFrame {
+                kind: FrameKind::ClientCiphertext,
+                session_id: self.id,
+                payload: self.e2ee.encrypt(&plain).unwrap(),
+            };
+            timeout(Duration::from_secs(5), runtime.handle_frame(frame))
+                .await
+                .expect("input held up the host connection");
+        }
+
+        async fn wait_for(
+            &mut self,
+            runtime: &Arc<HostRuntime>,
+            frames: &mut mpsc::Receiver<WireFrame>,
+            needle: &str,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !self.output.contains(needle) {
+                let frame = tokio::time::timeout_at(deadline, frames.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("no {needle:?} in terminal output"))
+                    .unwrap();
+                let credit = WireFrame::credit(frame.session_id, frame.payload.len() as u32);
+                let credit = WireFrame::decode(&credit.unwrap()).unwrap();
+                runtime.handle_frame(credit).await;
+                if frame.session_id == self.id && frame.kind == FrameKind::AgentCiphertext {
+                    let plain = self.e2ee.decrypt(&frame.payload).unwrap();
+                    self.output.push_str(&String::from_utf8_lossy(&plain[1..]));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocked_input_does_not_hold_up_its_own_or_other_sessions() {
+        let runtime = HostRuntime::new(HostRuntimeConfig {
+            host_id: Uuid::new_v4(),
+            identity_key: Arc::new(P256IdentityKey::generate().unwrap()),
+            webauthn: None,
+            require_passkey: false,
+            max_sessions: 4,
+            max_upload_total_bytes: MAX_UPLOAD_BYTES,
+            pinned_passkeys: PinnedPasskeys {
+                user_id: Uuid::new_v4(),
+                passkeys: Vec::new(),
+            },
+            persist_passkeys: None,
+        })
+        .unwrap();
+        let mut frames = runtime.take_outbound_rx().await.unwrap();
+        // The other session opens first, because `open` expects no other output.
+        let mut other = TestClient::open(&runtime, &mut frames).await;
+        other.type_text(&runtime, "echo RE''ADY\r").await;
+        other.wait_for(&runtime, &mut frames, "READY").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while frames.try_recv().is_ok() {}
+        let mut blocked = TestClient::open(&runtime, &mut frames).await;
+        blocked.type_text(&runtime, "stty -echo; echo RE''ADY; sleep 60\r").await;
+        blocked.wait_for(&runtime, &mut frames, "READY").await;
+        // More messages than any queue on the way holds.
+        for _ in 0..300 {
+            blocked.type_text(&runtime, &"x\n".repeat(500)).await;
+        }
+        blocked.type_text(&runtime, "\u{3}").await;
+        blocked.type_text(&runtime, "echo AL''IVE\r").await;
+        blocked.wait_for(&runtime, &mut frames, "ALIVE").await;
+
+        blocked.type_text(&runtime, "sleep 60\r").await;
+        blocked.type_text(&runtime, &"x\n".repeat(5000)).await;
+        runtime.close_session(blocked.id, None).await;
+        assert_eq!(runtime.sessions.lock().await.len(), 1);
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ import {
   UPLOAD_CHUNK_PLAIN_BYTES,
   createEphemeralClientKey,
   establishClientE2eeSession,
+  splitInput,
   validateAndQuoteUploadPath,
 } from '/e2ee.js';
 
@@ -43,6 +44,9 @@ const RECONNECT_INITIAL_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30_000;
 const MAX_URL_NOTICES_PER_WINDOW = 5;
 const MAX_OSC52_BYTES = 1024 * 1024;
+// Hosts refuse terminals larger than this.
+const MAX_COLS = 500;
+const MAX_ROWS = 250;
 
 const decoder = new TextDecoder();
 
@@ -246,12 +250,17 @@ function createTabTerminal(tab) {
     }
     const modifier = event.ctrlKey || event.metaKey;
     if (modifier && event.shiftKey && event.code === 'KeyV') {
+      // The browser pastes on this shortcut as well, which would insert the text twice.
+      event.preventDefault();
+      if (event.repeat) return false;
       navigator.clipboard?.readText().then(text => terminal.paste(text)).catch(() => {
         showClipboardNotice('Clipboard access was blocked. Check the browser clipboard permission.');
       });
       return false;
     }
     if (modifier && event.shiftKey && event.code === 'KeyF') {
+      event.preventDefault();
+      if (event.repeat) return false;
       toggleFullscreen();
       return false;
     }
@@ -260,7 +269,9 @@ function createTabTerminal(tab) {
   const resizeObserver = new ResizeObserver(() => fitTab(tab));
   resizeObserver.observe(pane);
 
-  terminal.onData(data => enqueueSend(tab, () => tab.e2ee?.encryptInput(data)));
+  terminal.onData(data => {
+    for (const piece of splitInput(data)) enqueueSend(tab, () => tab.e2ee?.encryptInput(piece));
+  });
   terminal.onResize(({ cols, rows }) => enqueueSend(tab, () => tab.e2ee?.encryptResize(cols, rows)));
 
   tab.pane = pane;
@@ -522,7 +533,12 @@ function setTabStatus(tab, status, message = '') {
 function fitTab(tab) {
   if (!tab || tab.pane.hidden || terminalShell.hidden) return;
   try {
-    tab.fitAddon.fit();
+    const size = tab.fitAddon.proposeDimensions();
+    if (size && (size.cols > MAX_COLS || size.rows > MAX_ROWS)) {
+      tab.terminal.resize(Math.min(size.cols, MAX_COLS), Math.min(size.rows, MAX_ROWS));
+    } else {
+      tab.fitAddon.fit();
+    }
   } catch {
     // Fit addon can run before layout is computed.
   }
