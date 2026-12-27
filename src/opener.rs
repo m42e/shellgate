@@ -101,7 +101,9 @@ impl BrowserOpeners {
                 .map(|path| OsString::from(format!("{path} --open-url")))
                 .unwrap_or_else(|| OsString::from("shellgate-open"));
             let directory =
-                private_temp_base().join(format!("shellgate-openers-{}", uuid::Uuid::new_v4()));
+                // Kept short: macOS limits socket paths to 103 bytes, and its
+                // temporary directory already takes up half of that.
+                private_temp_base().join(format!("shellgate-{}", uuid::Uuid::new_v4().simple()));
             fs::create_dir(&directory)?;
             if let Err(error) = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)) {
                 let _ = fs::remove_dir_all(&directory);
