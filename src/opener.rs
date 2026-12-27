@@ -270,12 +270,11 @@ fn web_url(raw: &OsStr) -> Option<String> {
 
 fn emit_open_url_string(url: &str) -> io::Result<()> {
     #[cfg(unix)]
-    if let Some(socket_path) = env::var_os(SOCKET_PATH_ENV) {
-        if let Ok(mut socket) = std::os::unix::net::UnixStream::connect(PathBuf::from(socket_path))
-        {
-            socket.write_all(url.as_bytes())?;
-            return Ok(());
-        }
+    if let Some(socket_path) = env::var_os(SOCKET_PATH_ENV)
+        && let Ok(mut socket) = std::os::unix::net::UnixStream::connect(PathBuf::from(socket_path))
+    {
+        socket.write_all(url.as_bytes())?;
+        return Ok(());
     }
 
     #[cfg(unix)]

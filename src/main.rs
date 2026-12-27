@@ -1,10 +1,12 @@
 mod agent;
 mod config;
 mod crypto;
+mod forward;
 mod host_runtime;
 mod hub;
 mod opener;
 mod protocol;
+mod service;
 mod store;
 mod terminal;
 
@@ -63,6 +65,7 @@ pub(crate) struct AppState {
     pending_registration: Mutex<HashMap<String, PendingRegistration>>,
     pending_authentication: Mutex<HashMap<String, PendingAuthentication>>,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
+    forward_ports: Mutex<forward::ForwardPorts>,
     pub(crate) hub: Arc<HubRegistry>,
 }
 
@@ -149,6 +152,7 @@ impl AppState {
             Arc::new(Self {
                 config,
                 webauthn,
+                forward_ports: Mutex::new(forward::ForwardPorts::new(&persistent.forward_ports)),
                 persistent: Mutex::new(persistent),
                 bootstrap: Mutex::new(bootstrap),
                 pending_registration: Mutex::new(HashMap::new()),
@@ -245,6 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match command {
         CliCommand::Hub(config) => run_hub(config).await?,
+        CliCommand::Install(config) => service::install_service(&config)?,
         CliCommand::AgentJoin(join_cfg) => {
             agent::run_join(join_cfg).await.map_err(io::Error::other)?;
         }
@@ -319,6 +324,7 @@ async fn run_hub(config: Config) -> Result<(), Box<dyn std::error::Error>> {
 fn build_router(state: SharedState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/favicon.svg", get(favicon_svg))
         .route("/app.js", get(app_js))
         .route("/webauthn.js", get(webauthn_js))
         .route("/e2ee.js", get(e2ee_js))
@@ -348,8 +354,11 @@ fn build_router(state: SharedState) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/logout/all", post(logout_all))
         .merge(hub::routes())
+        .merge(forward::management_routes())
         .layer(axum::extract::DefaultBodyLimit::max(512 * 1024))
         .layer(middleware::from_fn(security_headers))
+        // Forwarded apps supply their own content security policy.
+        .merge(forward::proxy_routes())
         .with_state(state)
 }
 
@@ -378,6 +387,12 @@ async fn index() -> Response {
     asset(
         include_bytes!(concat!(env!("OUT_DIR"), "/static/index.html")),
         "text/html; charset=utf-8",
+    )
+}
+async fn favicon_svg() -> Response {
+    cached_asset(
+        include_bytes!(concat!(env!("OUT_DIR"), "/static/favicon.svg")),
+        "image/svg+xml",
     )
 }
 async fn app_js() -> Response {

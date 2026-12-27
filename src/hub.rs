@@ -131,7 +131,7 @@ enum PasskeySyncSignal {
 }
 
 enum SessionEvent {
-    Challenge(AgentToHubControl),
+    Challenge(Box<AgentToHubControl>),
     Ciphertext(Vec<u8>),
     Closed,
 }
@@ -189,7 +189,7 @@ impl ConnectedHost {
                             sessions.get(&frame.session_id).map(|s| s.event_tx.clone())
                         };
                         if let Some(tx) = tx {
-                            let _ = tx.send(SessionEvent::Challenge(ctrl)).await;
+                            let _ = tx.send(SessionEvent::Challenge(Box::new(ctrl))).await;
                         }
                     }
                     AgentToHubControl::SessionClosed { .. } => {
@@ -799,13 +799,17 @@ async fn handle_browser_host_ws(
     }
 
     // Wait for Agent SessionChallenge before entering steady-state relay.
-    let challenge = match timeout(AGENT_RPC_TIMEOUT, event_rx.recv()).await {
-        Ok(Some(SessionEvent::Challenge(AgentToHubControl::SessionChallenge {
+    let control = match timeout(AGENT_RPC_TIMEOUT, event_rx.recv()).await {
+        Ok(Some(SessionEvent::Challenge(control))) => Some(*control),
+        _ => None,
+    };
+    let challenge = match control {
+        Some(AgentToHubControl::SessionChallenge {
             agent_ephemeral_pubkey,
             signature,
             require_passkey,
             webauthn_options,
-        }))) => BrowserSessionChallenge {
+        }) => BrowserSessionChallenge {
             kind: "e2ee-challenge".to_owned(),
             session_id,
             host_id: host.host_id,

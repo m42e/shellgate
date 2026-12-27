@@ -39,6 +39,10 @@ const hostsModalAlert = document.querySelector('#hosts-modal-alert');
 const hostsList = document.querySelector('#hosts-list');
 const enrollForm = document.querySelector('#enroll-form');
 const enrollOutput = document.querySelector('#enroll-output');
+const forwardForm = document.querySelector('#forward-form');
+const forwardPort = document.querySelector('#forward-port');
+const forwardAlert = document.querySelector('#forward-alert');
+const forwardList = document.querySelector('#forward-list');
 
 const passkeysModal = document.querySelector('#passkeys-modal');
 const passkeysModalAlert = document.querySelector('#passkeys-modal-alert');
@@ -276,9 +280,9 @@ function createTabTerminal(tab) {
   resizeObserver.observe(pane);
 
   terminal.onData(data => {
-    for (const piece of splitInput(data)) enqueueSend(tab, () => tab.e2ee?.encryptInput(piece));
+    for (const piece of splitInput(data)) enqueueSend(tab, e2ee => e2ee.encryptInput(piece));
   });
-  terminal.onResize(({ cols, rows }) => enqueueSend(tab, () => tab.e2ee?.encryptResize(cols, rows)));
+  terminal.onResize(({ cols, rows }) => enqueueSend(tab, e2ee => e2ee.encryptResize(cols, rows)));
 
   tab.pane = pane;
   tab.terminal = terminal;
@@ -287,13 +291,14 @@ function createTabTerminal(tab) {
 }
 
 function enqueueSend(tab, produceEncrypted) {
-  if (!tab.ready || tab.socket?.readyState !== WebSocket.OPEN || !tab.e2ee) return;
+  const { socket, e2ee } = tab;
+  if (!tab.ready || socket?.readyState !== WebSocket.OPEN || !e2ee) return;
   tab.sendQueue = tab.sendQueue
     .then(async () => {
-      if (!tab.ready || tab.socket?.readyState !== WebSocket.OPEN || !tab.e2ee) return;
-      const encrypted = await produceEncrypted();
-      if (encrypted && tab.socket?.readyState === WebSocket.OPEN) {
-        tab.socket.send(encrypted);
+      if (tab.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+      const encrypted = await produceEncrypted(e2ee);
+      if (tab.socket === socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(encrypted);
       }
     })
     .catch(() => {});
@@ -419,6 +424,8 @@ function openHostTab(host) {
     requirePasskey: Boolean(host.requirePasskey),
     status: 'connecting',
     ready: false,
+    hasOpenedPty: false,
+    connecting: false,
     socket: null,
     e2ee: null,
     sessionId: null,
@@ -458,9 +465,7 @@ function closeTab(tabId) {
   const sock = tab.socket;
   tab.socket = null;
   sock?.close(1000, 'Tab closed');
-  tab.resizeObserver?.disconnect();
-  tab.terminal?.dispose();
-  tab.pane?.remove();
+  disposeTabTerminal(tab);
   tabs.delete(tabId);
 
   if (activeTabId === tabId) {
@@ -475,6 +480,12 @@ function closeTab(tabId) {
   } else {
     renderTabsBar();
   }
+}
+
+function disposeTabTerminal(tab) {
+  tab.resizeObserver.disconnect();
+  tab.terminal.dispose();
+  tab.pane.remove();
 }
 
 function renderTabsBar() {
@@ -559,32 +570,35 @@ function clearTabReconnect(tab) {
 
 async function connectTab(tab) {
   if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
-  if (tab.socket && (tab.socket.readyState === WebSocket.OPEN || tab.socket.readyState === WebSocket.CONNECTING)) {
-    return;
-  }
+  if (tab.connecting || (tab.socket && tab.socket.readyState < WebSocket.CLOSING)) return;
   clearTabReconnect(tab);
   setTabStatus(tab, 'connecting', `Connecting to ${tab.hostName}…`);
 
+  tab.connecting = true;
+  let clientEph;
+  let connection;
   try {
     await withFreshAuthRetry(() => api(`/api/hosts/${encodeURIComponent(tab.hostId)}/preflight`, { method: 'POST' }));
+    if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
+    fitTab(tab);
+    clientEph = await createEphemeralClientKey();
+    if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
+
+    const wsUrl = new URL(`/api/hosts/${encodeURIComponent(tab.hostId)}/terminal`, location.href);
+    wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    connection = new WebSocket(wsUrl);
   } catch (error) {
+    if (!tabs.has(tab.id)) return;
     if (error.status === 401) {
       await returnToLogin();
       return;
     }
-    setTabStatus(tab, 'disconnected', `${tab.hostName}: ${error.message} (click to retry)`);
     scheduleTabReconnect(tab);
     return;
+  } finally {
+    tab.connecting = false;
   }
 
-  if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
-  fitTab(tab);
-
-  const clientEph = await createEphemeralClientKey();
-  const wsUrl = new URL(`/api/hosts/${encodeURIComponent(tab.hostId)}/terminal`, location.href);
-  wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-
-  const connection = new WebSocket(wsUrl);
   connection.binaryType = 'arraybuffer';
   tab.socket = connection;
   tab.ready = false;
@@ -610,6 +624,7 @@ async function connectTab(tab) {
     tab.recvQueue = tab.recvQueue
       .then(() => handleTabWsMessage(tab, connection, clientEph, event.data))
       .catch(error => {
+        if (tab.socket !== connection) return;
         setTabStatus(tab, 'disconnected', `E2EE error on ${tab.hostName}: ${error.message}`);
         connection.close(1008, 'E2EE verification failed');
       });
@@ -633,6 +648,7 @@ async function connectTab(tab) {
 }
 
 async function handleTabWsMessage(tab, connection, clientEph, data) {
+  if (tab.socket !== connection) return;
   if (typeof data === 'string') {
     if (tab.e2ee) throw new Error('Unexpected unencrypted frame after E2EE handshake.');
     const challenge = JSON.parse(data);
@@ -644,6 +660,7 @@ async function handleTabWsMessage(tab, connection, clientEph, data) {
       throw new Error('SECURITY WARNING: host identity key changed unexpectedly!');
     }
     const e2ee = await establishClientE2eeSession(clientEph, challenge);
+    if (tab.socket !== connection) return;
     seenHostKeys.set(tab.hostId, challenge.agentPublicKey);
 
     tab.e2ee = e2ee;
@@ -667,16 +684,26 @@ async function handleTabWsMessage(tab, connection, clientEph, data) {
 
   if (!tab.e2ee) throw new Error('Received binary frame before E2EE handshake.');
   const plain = await tab.e2ee.decryptFrame(data);
+  if (tab.socket !== connection) return;
   if (!plain.byteLength) throw new Error('Empty decrypted E2EE frame.');
   const kind = plain[0];
   const body = plain.subarray(1);
 
   if (kind === PTY_PLAIN_READY) {
+    if (tab.hasOpenedPty) {
+      // Reconnect starts a new PTY. Discard the old emulator's modes and pending writes.
+      const wasFocused = tab.pane.contains(document.activeElement);
+      disposeTabTerminal(tab);
+      createTabTerminal(tab);
+      tab.pane.hidden = tab.id !== activeTabId;
+      if (wasFocused && !tab.pane.hidden) tab.terminal.focus();
+    }
+    tab.hasOpenedPty = true;
     tab.ready = true;
     tab.reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
     setTabStatus(tab, 'connected', '');
     fitTab(tab);
-    enqueueSend(tab, () => tab.e2ee?.encryptResize(tab.terminal.cols, tab.terminal.rows));
+    enqueueSend(tab, e2ee => e2ee.encryptResize(tab.terminal.cols, tab.terminal.rows));
     tab.terminal.write(
       `\r\n\x1b[90mConnected to ${tab.hostName} (E2EE verified · ${tab.fingerprint}). Run tmux as usual on the host.\x1b[0m\r\n\r\n`,
     );
@@ -713,7 +740,7 @@ async function reconnectTabAfterDisconnect(tab) {
   if (reconnectingPaused) return;
   if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
   const active = await checkSession();
-  if (active === false || !tabs.has(tab.id)) return;
+  if (active === false || !tabs.has(tab.id) || tab.socket || tab.connecting) return;
   scheduleTabReconnect(tab);
 }
 
@@ -1131,15 +1158,73 @@ document.querySelector('#new-tab-button').addEventListener('click', () => {
   if (host) openHostTab(host);
 });
 
+async function refreshForwards() {
+  const { ports } = await api('/api/ports');
+  forwardList.replaceChildren();
+  if (ports.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'modal-subtitle';
+    empty.textContent = 'No ports forwarded.';
+    forwardList.appendChild(empty);
+    return;
+  }
+  for (const port of ports) {
+    const row = document.createElement('div');
+    row.className = 'host-row';
+    const link = document.createElement('a');
+    link.href = `/port/${port}/`;
+    link.textContent = `/port/${port}/`;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'toolbar-button danger-button';
+    remove.textContent = 'Remove';
+    remove.setAttribute('aria-label', `Remove port ${port} forward`);
+    remove.addEventListener('click', async () => {
+      forwardAlert.hidden = true;
+      remove.disabled = true;
+      try {
+        await api(`/api/ports/${port}`, { method: 'DELETE' });
+        await refreshForwards();
+      } catch (error) {
+        showError(error, forwardAlert);
+      } finally {
+        remove.disabled = false;
+      }
+    });
+    row.append(link, remove);
+    forwardList.appendChild(row);
+  }
+}
+
+forwardForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const port = forwardPort.valueAsNumber;
+  const submit = forwardForm.querySelector('button');
+  forwardAlert.hidden = true;
+  forwardPort.disabled = submit.disabled = true;
+  try {
+    await withFreshAuthRetry(() => api(`/api/ports/${port}`, { method: 'PUT' }));
+    forwardForm.reset();
+    await refreshForwards();
+  } catch (error) {
+    showError(error, forwardAlert);
+  } finally {
+    forwardPort.disabled = submit.disabled = false;
+  }
+});
+
 document.querySelector('#hosts-button').addEventListener('click', async () => {
   hostsModalAlert.hidden = true;
+  forwardAlert.hidden = true;
+  forwardList.replaceChildren();
   enrollOutput.hidden = true;
   hostsModal.hidden = false;
-  try {
-    await refreshHosts();
-  } catch (err) {
-    showError(err, hostsModalAlert);
-  }
+  await Promise.all([
+    refreshHosts().catch((error) => showError(error, hostsModalAlert)),
+    refreshForwards().catch((error) => showError(error, forwardAlert)),
+  ]);
 });
 
 document.querySelector('#hosts-refresh-button').addEventListener('click', async () => {

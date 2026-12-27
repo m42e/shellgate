@@ -1,7 +1,9 @@
 use std::{
+    collections::BTreeSet,
     fs,
     fs::OpenOptions,
     io::Write,
+    num::NonZeroU16,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -56,6 +58,8 @@ pub struct PersistentState {
     pub local_identity_pkcs8: Option<String>,
     #[serde(default)]
     pub hosts: Vec<EnrolledHost>,
+    #[serde(default)]
+    pub forward_ports: BTreeSet<NonZeroU16>,
 }
 
 impl PersistentState {
@@ -71,6 +75,7 @@ impl PersistentState {
                 local_host_id: None,
                 local_identity_pkcs8: None,
                 hosts: Vec::new(),
+                forward_ports: BTreeSet::new(),
             }
         };
 

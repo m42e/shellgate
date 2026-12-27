@@ -2,6 +2,7 @@ use std::{env, fs, path::Path};
 
 const SOURCES: &[&str] = &[
     "index.html",
+    "favicon.svg",
     "app.js",
     "webauthn.js",
     "e2ee.js",
