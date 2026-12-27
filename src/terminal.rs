@@ -272,7 +272,7 @@ fn spawn_sized(command: CommandBuilder, cols: u16, rows: u16) -> io::Result<PtyP
         .openpty(pty_size(cols, rows))
         .map_err(to_io)?;
     let reader = pair.master.try_clone_reader().map_err(to_io)?;
-    let writer = pair.master.take_writer().map_err(to_io)?;
+    let writer = input_writer(pair.master.as_ref())?;
     let child = pair.slave.spawn_command(command).map_err(to_io)?;
     drop(pair.slave);
 
@@ -294,6 +294,23 @@ fn spawn_sized(command: CommandBuilder, cols: u16, rows: u16) -> io::Result<PtyP
         .name("pty-writer".into())
         .spawn(move || write_input(writer, &input))?;
     Ok(process)
+}
+
+/// `take_writer` would type Enter and Ctrl+D into the terminal when dropped,
+/// which runs a half-typed command when its tab closes.
+#[cfg(unix)]
+fn input_writer(master: &(dyn MasterPty + Send)) -> io::Result<Box<dyn Write + Send>> {
+    let fd = master
+        .as_raw_fd()
+        .ok_or_else(|| io::Error::other("the PTY has no file descriptor"))?;
+    // SAFETY: `master` owns the descriptor and is borrowed for this call.
+    let fd = unsafe { rustix::fd::BorrowedFd::borrow_raw(fd) };
+    Ok(Box::new(std::fs::File::from(fd.try_clone_to_owned()?)))
+}
+
+#[cfg(not(unix))]
+fn input_writer(master: &(dyn MasterPty + Send)) -> io::Result<Box<dyn Write + Send>> {
+    master.take_writer().map_err(to_io)
 }
 
 fn read_output(mut reader: Box<dyn Read + Send>, output: &mpsc::Sender<Vec<u8>>) {
@@ -411,13 +428,33 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_sends_sighup_before_forcing_kill() {
-        let mut pty = shell("trap 'printf HUP_OK; exit 0' HUP; printf READY; while :; do sleep 1; done");
+        let mut pty = shell("trap 'printf HUP_OK; exit 0' HUP; printf READY; read -r line");
         let mut output = pty.take_output().unwrap();
         wait_for(&mut output, "READY").await;
         let stopped = tokio::task::spawn_blocking(move || pty.stop());
         wait_for(&mut output, "HUP_OK").await;
         drop(output);
         stopped.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_does_not_run_a_half_typed_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("created");
+        let mut command = CommandBuilder::new("/bin/bash");
+        command.args(["--noprofile", "--norc", "-i"]);
+        command.env("HISTFILE", "");
+        command.env("PS1", "READY");
+        let mut pty = spawn(command).unwrap();
+        let mut output = pty.take_output().unwrap();
+        wait_for(&mut output, "READY").await;
+        pty.send_input(format!("echo > '{}' # typed", file.display()).as_bytes())
+            .unwrap();
+        wait_for(&mut output, "typed").await;
+        drop(output);
+        tokio::task::spawn_blocking(move || pty.stop()).await.unwrap();
+        assert!(!file.exists());
     }
 
     /// On macOS, waiting for a program with unread output used to hang.
