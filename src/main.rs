@@ -8,13 +8,15 @@ mod protocol;
 mod store;
 mod terminal;
 
-use std::{collections::HashMap, io, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, convert::Infallible, fmt, io, net::SocketAddr, sync::Arc, time::Duration,
+};
 
 use axum::{
     Json, Router,
     body::Body,
-    extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{ConnectInfo, FromRequestParts, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -36,7 +38,7 @@ use crate::{
     host_runtime::{HostRuntime, HostRuntimeConfig, MAX_RUNTIME_UPLOAD_BYTES, PinnedPasskeys},
     hub::{ConnectedHost, HubRegistry},
     protocol::WireFrame,
-    store::{PersistentState, store},
+    store::{PersistentState, StoredPasskey, store, unix_now},
 };
 
 const SESSION_COOKIE: &str = "shellgate_session";
@@ -46,6 +48,7 @@ const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_PASSKEYS: usize = 8;
 const MAX_PENDING_CHALLENGES: usize = 32;
+const MAX_PASSKEY_NAME_CHARS: usize = 64;
 
 pub(crate) type SharedState = Arc<AppState>;
 
@@ -65,7 +68,14 @@ struct Bootstrap {
     expires_at: Instant,
 }
 
+/// Identifies a session. This is the hash of its first token and stays the same
+/// when signing in again replaces the token, so that open terminals carry on.
+type SessionId = [u8; 32];
+
 struct Session {
+    id: SessionId,
+    /// The passkey last used to sign in; removing it ends the session.
+    credential_id: CredentialID,
     authenticated_at: Instant,
     last_seen_at: Instant,
     expires_at: Instant,
@@ -74,7 +84,7 @@ struct Session {
 #[derive(Clone, PartialEq)]
 enum RegistrationOwner {
     Bootstrap,
-    Session([u8; 32]),
+    Session(SessionId),
 }
 
 struct PendingRegistration {
@@ -86,6 +96,28 @@ struct PendingRegistration {
 struct PendingAuthentication {
     state: PasskeyAuthentication,
     expires_at: Instant,
+}
+
+/// The address of the connecting client, for log messages. This is the proxy
+/// when one is in front, because forwarded headers are not trusted.
+pub(crate) struct Peer(Option<SocketAddr>);
+
+impl<S: Sync> FromRequestParts<S> for Peer {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let info = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        Ok(Self(info.map(|info| info.0)))
+    }
+}
+
+impl fmt::Display for Peer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(address) => address.fmt(f),
+            None => f.write_str("unknown"),
+        }
+    }
 }
 
 impl AppState {
@@ -135,7 +167,7 @@ impl AppState {
                 .local_host_id
                 .ok_or_else(|| "missing local_host_id in persistent state".to_owned())?;
             let local_key = p.local_identity()?;
-            (local_id, Arc::new(local_key), p.user_id, p.passkeys.clone())
+            (local_id, Arc::new(local_key), p.user_id, p.passkey_keys())
         };
 
         let runtime = HostRuntime::new(HostRuntimeConfig {
@@ -267,14 +299,14 @@ async fn run_hub(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
         tracing::info!(address = %listen, origin = %display_origin, "Shellgate hub listening with HTTPS");
         axum_server::bind_rustls(listen, tls)
-            .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await?;
     } else {
         let listener = TcpListener::bind(listen).await?;
         tracing::info!(address = %listen, origin = %display_origin, "Shellgate hub listening on loopback");
         axum::serve(
             listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await?;
     }
@@ -306,6 +338,8 @@ fn build_router(state: SharedState) -> Router {
         .route("/api/setup/register/finish", post(setup_register_finish))
         .route("/api/auth/start", post(auth_start))
         .route("/api/auth/finish", post(auth_finish))
+        .route("/api/passkeys", get(list_passkeys))
+        .route("/api/passkeys/remove", post(remove_passkey))
         .route("/api/passkeys/register/start", post(extra_register_start))
         .route("/api/passkeys/register/finish", post(extra_register_finish))
         .route("/api/logout", post(logout))
@@ -554,7 +588,7 @@ async fn begin_registration(
     let exclude: Vec<_> = persistent
         .passkeys
         .iter()
-        .map(|key| key.cred_id().clone())
+        .map(|stored| stored.key.cred_id().clone())
         .collect();
     drop(persistent);
 
@@ -599,6 +633,7 @@ struct RegistrationFinishRequest {
     challenge_id: String,
     credential: RegisterPublicKeyCredential,
     bootstrap_token: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -610,22 +645,25 @@ struct AuthenticationFinishRequest {
 
 async fn setup_register_finish(
     State(state): State<SharedState>,
+    peer: Peer,
     headers: HeaderMap,
     Json(request): Json<RegistrationFinishRequest>,
 ) -> Response {
-    finish_registration(&state, &headers, request, true).await
+    finish_registration(&state, &peer, &headers, request, true).await
 }
 
 async fn extra_register_finish(
     State(state): State<SharedState>,
+    peer: Peer,
     headers: HeaderMap,
     Json(request): Json<RegistrationFinishRequest>,
 ) -> Response {
-    finish_registration(&state, &headers, request, false).await
+    finish_registration(&state, &peer, &headers, request, false).await
 }
 
 async fn finish_registration(
     state: &SharedState,
+    peer: &Peer,
     headers: &HeaderMap,
     request: RegistrationFinishRequest,
     is_setup: bool,
@@ -663,8 +701,13 @@ async fn finish_registration(
         .finish_passkey_registration(&request.credential, &pending.state)
     {
         Ok(passkey) => passkey,
-        Err(_) => return api_error(StatusCode::BAD_REQUEST, "passkey_registration_failed"),
+        Err(error) => {
+            tracing::warn!(%peer, %error, "passkey registration failed");
+            return api_error(StatusCode::BAD_REQUEST, "passkey_registration_failed");
+        }
     };
+    let credential_id = passkey.cred_id().clone();
+    let name = request.name.as_deref().and_then(passkey_name);
 
     {
         let mut persistent = state.persistent.lock().await;
@@ -678,11 +721,16 @@ async fn finish_registration(
         if persistent
             .passkeys
             .iter()
-            .any(|existing| existing.cred_id() == passkey.cred_id())
+            .any(|existing| existing.key.cred_id() == &credential_id)
         {
             return api_error(StatusCode::CONFLICT, "passkey_already_registered");
         }
-        persistent.passkeys.push(passkey);
+        persistent.passkeys.push(StoredPasskey {
+            key: passkey,
+            name: name.clone(),
+            created_at: Some(unix_now()),
+            last_used_at: None,
+        });
         if let Err(error) = store(&state.config.state_file, &persistent) {
             persistent.passkeys.pop();
             tracing::error!(%error, "failed to persist passkey");
@@ -693,13 +741,114 @@ async fn finish_registration(
         }
     }
 
+    tracing::info!(%peer, name = name.as_deref().unwrap_or("unnamed"), "passkey added");
+
     if matches!(pending.owner, RegistrationOwner::Bootstrap) {
         *state.bootstrap.lock().await = None;
-        let token = issue_session(state).await;
+        let token = issue_session(state, headers, credential_id).await;
         cookie_json(state, json!({ "ok": true }), &token)
     } else {
         Json(json!({ "ok": true })).into_response()
     }
+}
+
+/// Cleans up a user-supplied passkey name; `None` if nothing usable is left.
+fn passkey_name(raw: &str) -> Option<String> {
+    let name: String = raw
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_PASSKEY_NAME_CHARS)
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PasskeySummary {
+    id: CredentialID,
+    name: Option<String>,
+    created_at: Option<u64>,
+    last_used_at: Option<u64>,
+    /// Whether this passkey was used to sign in to the current session.
+    current: bool,
+}
+
+async fn list_passkeys(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let Some(session) = authenticated_session(&state, &headers, false).await else {
+        return api_error(StatusCode::UNAUTHORIZED, "sign_in_required");
+    };
+    let persistent = state.persistent.lock().await;
+    let current = session_credential(&state, &session).await;
+    let passkeys: Vec<_> = persistent
+        .passkeys
+        .iter()
+        .map(|stored| PasskeySummary {
+            id: stored.key.cred_id().clone(),
+            name: stored.name.clone(),
+            created_at: stored.created_at,
+            last_used_at: stored.last_used_at,
+            current: current.as_ref() == Some(stored.key.cred_id()),
+        })
+        .collect();
+    Json(json!({ "passkeys": passkeys })).into_response()
+}
+
+#[derive(Deserialize)]
+struct RemovePasskeyRequest {
+    id: CredentialID,
+}
+
+/// Removes a passkey and ends every session that was signed in with it.
+async fn remove_passkey(
+    State(state): State<SharedState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Json(request): Json<RemovePasskeyRequest>,
+) -> Response {
+    if !origin_is_valid(&state, &headers) {
+        return api_error(StatusCode::FORBIDDEN, "origin_rejected");
+    }
+    let Some(session) = authenticated_session(&state, &headers, true).await else {
+        return api_error(StatusCode::UNAUTHORIZED, "recent_passkey_sign_in_required");
+    };
+
+    let mut persistent = state.persistent.lock().await;
+    let Some(index) = persistent
+        .passkeys
+        .iter()
+        .position(|stored| stored.key.cred_id() == &request.id)
+    else {
+        return api_error(StatusCode::NOT_FOUND, "passkey_not_registered");
+    };
+    if persistent.passkeys.len() == 1 {
+        return api_error(StatusCode::CONFLICT, "last_passkey");
+    }
+    let removed = persistent.passkeys.remove(index);
+    if let Err(error) = store(&state.config.state_file, &persistent) {
+        persistent.passkeys.insert(index, removed);
+        tracing::error!(%error, "failed to persist passkey removal");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "passkey_persistence_failed",
+        );
+    }
+
+    // `persistent` is still locked, so no sign-in with the removed passkey can
+    // slip in between.
+    let mut sessions = state.sessions.lock().await;
+    let ended: Vec<SessionId> = sessions
+        .extract_if(|_, session| session.credential_id == request.id)
+        .map(|(_, session)| session.id)
+        .collect();
+    drop(sessions);
+    drop(persistent);
+    for id in &ended {
+        state.hub.close_browser_sessions_for_cookie(id).await;
+    }
+    let signed_out = ended.contains(&session);
+    tracing::info!(%peer, name = removed.name.as_deref().unwrap_or("unnamed"), "passkey removed");
+    Json(json!({ "ok": true, "signedOut": signed_out })).into_response()
 }
 
 async fn auth_start(State(state): State<SharedState>, headers: HeaderMap) -> Response {
@@ -710,10 +859,9 @@ async fn auth_start(State(state): State<SharedState>, headers: HeaderMap) -> Res
     if persistent.passkeys.is_empty() {
         return api_error(StatusCode::CONFLICT, "passkey_setup_required");
     }
-    let (options, auth_state) = match state
-        .webauthn
-        .start_passkey_authentication(&persistent.passkeys)
-    {
+    let keys = persistent.passkey_keys();
+    drop(persistent);
+    let (options, auth_state) = match state.webauthn.start_passkey_authentication(&keys) {
         Ok(result) => result,
         Err(_) => {
             return api_error(
@@ -722,13 +870,24 @@ async fn auth_start(State(state): State<SharedState>, headers: HeaderMap) -> Res
             );
         }
     };
-    drop(persistent);
 
     let mut pending = state.pending_authentication.lock().await;
     let now = Instant::now();
     pending.retain(|_, value| value.expires_at > now);
     if pending.len() >= MAX_PENDING_CHALLENGES {
-        return api_error(StatusCode::TOO_MANY_REQUESTS, "too_many_pending_challenges");
+        // Refusing lets anyone who can reach this endpoint block sign-in by
+        // filling the list. Evicting avoids that, but a flood can then push out
+        // a sign-in that is in progress.
+        if !state.config.evict_oldest_challenge {
+            return api_error(StatusCode::TOO_MANY_REQUESTS, "too_many_pending_challenges");
+        }
+        if let Some(oldest) = pending
+            .iter()
+            .min_by_key(|(_, value)| value.expires_at)
+            .map(|(id, _)| id.clone())
+        {
+            pending.remove(&oldest);
+        }
     }
     let challenge_id = new_opaque_token();
     pending.insert(
@@ -747,6 +906,7 @@ async fn auth_start(State(state): State<SharedState>, headers: HeaderMap) -> Res
 
 async fn auth_finish(
     State(state): State<SharedState>,
+    peer: Peer,
     headers: HeaderMap,
     Json(request): Json<AuthenticationFinishRequest>,
 ) -> Response {
@@ -770,42 +930,55 @@ async fn auth_finish(
         .finish_passkey_authentication(&request.credential, &pending.state)
     {
         Ok(result) => result,
-        Err(_) => return api_error(StatusCode::UNAUTHORIZED, "passkey_authentication_failed"),
+        Err(error) => {
+            tracing::warn!(%peer, %error, "sign-in failed");
+            return api_error(StatusCode::UNAUTHORIZED, "passkey_authentication_failed");
+        }
     };
-    let Some(passkey) = persistent
+    let Some(stored) = persistent
         .passkeys
         .iter_mut()
-        .find(|passkey| passkey.cred_id() == result.cred_id())
+        .find(|stored| stored.key.cred_id() == result.cred_id())
     else {
+        tracing::warn!(%peer, "sign-in failed: passkey was removed");
         return api_error(StatusCode::UNAUTHORIZED, "passkey_not_registered");
     };
-    if passkey.update_credential(&result) == Some(true)
-        && let Err(error) = store(&state.config.state_file, &persistent)
-    {
+    let credential_changed = stored.key.update_credential(&result) == Some(true);
+    stored.last_used_at = Some(unix_now());
+    let name = stored.name.clone();
+    if let Err(error) = store(&state.config.state_file, &persistent) {
         tracing::error!(%error, "failed to persist updated passkey state");
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "passkey_persistence_failed",
-        );
+        // Losing only the last-used time is no reason to refuse the sign-in.
+        if credential_changed {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "passkey_persistence_failed",
+            );
+        }
     }
+    // Issued while `persistent` is locked, so that removing this passkey cannot
+    // miss the new session.
+    let token = issue_session(&state, &headers, result.cred_id().clone()).await;
     drop(persistent);
-    let token = issue_session(&state).await;
+    tracing::info!(%peer, name = name.as_deref().unwrap_or("unnamed"), "signed in");
     cookie_json(&state, json!({ "ok": true }), &token)
 }
 
-async fn logout(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+async fn logout(State(state): State<SharedState>, peer: Peer, headers: HeaderMap) -> Response {
     if !origin_is_valid(&state, &headers) {
         return api_error(StatusCode::FORBIDDEN, "origin_rejected");
     }
     if let Some(token) = cookie_value(&headers) {
-        let digest = token_hash(&token);
-        state.sessions.lock().await.remove(&digest);
-        state.hub.close_browser_sessions_for_cookie(&digest).await;
+        let ended = state.sessions.lock().await.remove(&token_hash(&token));
+        if let Some(session) = ended {
+            state.hub.close_browser_sessions_for_cookie(&session.id).await;
+            tracing::info!(%peer, "signed out");
+        }
     }
     clear_cookie_json(&state, json!({ "ok": true }))
 }
 
-async fn logout_all(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+async fn logout_all(State(state): State<SharedState>, peer: Peer, headers: HeaderMap) -> Response {
     if !origin_is_valid(&state, &headers) {
         return api_error(StatusCode::FORBIDDEN, "origin_rejected");
     }
@@ -814,6 +987,7 @@ async fn logout_all(State(state): State<SharedState>, headers: HeaderMap) -> Res
     }
     state.sessions.lock().await.clear();
     state.hub.close_all_browser_sessions().await;
+    tracing::info!(%peer, "signed out all sessions");
     clear_cookie_json(&state, json!({ "ok": true }))
 }
 
@@ -903,11 +1077,12 @@ fn idle_ttl(state: &AppState) -> Duration {
     }
 }
 
+/// Returns the ID of the session that the request's cookie belongs to.
 pub(crate) async fn authenticated_session(
     state: &AppState,
     headers: &HeaderMap,
     require_fresh: bool,
-) -> Option<[u8; 32]> {
+) -> Option<SessionId> {
     let token = cookie_value(headers)?;
     let digest = token_hash(&token);
     let now = Instant::now();
@@ -921,35 +1096,50 @@ pub(crate) async fn authenticated_session(
         return None;
     }
     session.last_seen_at = now;
-    Some(digest)
+    Some(session.id)
 }
 
-pub(crate) async fn session_is_active(state: &AppState, digest: &[u8; 32]) -> bool {
+pub(crate) async fn session_is_active(state: &AppState, id: &SessionId) -> bool {
     let now = Instant::now();
     let max_idle = idle_ttl(state);
     let mut sessions = state.sessions.lock().await;
     sessions.retain(|_, session| {
         session.expires_at > now && now.duration_since(session.last_seen_at) <= max_idle
     });
-    sessions.contains_key(digest)
+    sessions.values().any(|session| &session.id == id)
 }
 
-pub(crate) async fn touch_session(state: &AppState, digest: &[u8; 32]) {
+pub(crate) async fn touch_session(state: &AppState, id: &SessionId) {
     let now = Instant::now();
     let mut sessions = state.sessions.lock().await;
-    if let Some(session) = sessions.get_mut(digest) {
+    if let Some(session) = sessions.values_mut().find(|session| &session.id == id) {
         session.last_seen_at = now;
     }
 }
 
-async fn issue_session(state: &AppState) -> String {
+async fn session_credential(state: &AppState, id: &SessionId) -> Option<CredentialID> {
+    let sessions = state.sessions.lock().await;
+    sessions
+        .values()
+        .find(|session| &session.id == id)
+        .map(|session| session.credential_id.clone())
+}
+
+/// Starts a session, or renews the request's current one under a new token.
+async fn issue_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    credential_id: CredentialID,
+) -> String {
     let token = new_opaque_token();
+    let digest = token_hash(&token);
     let now = Instant::now();
     let max_idle = idle_ttl(state);
     let mut sessions = state.sessions.lock().await;
     sessions.retain(|_, session| {
         session.expires_at > now && now.duration_since(session.last_seen_at) <= max_idle
     });
+    let renewed = cookie_value(headers).and_then(|old| sessions.remove(&token_hash(&old)));
     if sessions.len() >= 32
         && let Some(oldest) = sessions
             .iter()
@@ -959,8 +1149,10 @@ async fn issue_session(state: &AppState) -> String {
         sessions.remove(&oldest);
     }
     sessions.insert(
-        token_hash(&token),
+        digest,
         Session {
+            id: renewed.map_or(digest, |session| session.id),
+            credential_id,
             authenticated_at: now,
             last_seen_at: now,
             expires_at: now + SESSION_TTL,
@@ -1286,8 +1478,8 @@ mod tests {
             .unwrap();
         assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
 
-        let token1 = issue_session(&state).await;
-        let token2 = issue_session(&state).await;
+        let token1 = issue_session(&state, &HeaderMap::new(), CredentialID::from(vec![1])).await;
+        let token2 = issue_session(&state, &HeaderMap::new(), CredentialID::from(vec![1])).await;
         let authenticated = app
             .clone()
             .oneshot(
@@ -1327,7 +1519,7 @@ mod tests {
         assert_eq!(check_t2.status(), StatusCode::UNAUTHORIZED);
 
         // Test idle expiry
-        let token3 = issue_session(&state).await;
+        let token3 = issue_session(&state, &HeaderMap::new(), CredentialID::from(vec![1])).await;
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let expired = app
             .oneshot(
@@ -1350,7 +1542,7 @@ mod tests {
         let (state, _) = AppState::new(test_config(&state_path), persistent).unwrap();
         state.start_local_host().await.unwrap();
         let app = build_router(state.clone());
-        let token = issue_session(&state).await;
+        let token = issue_session(&state, &HeaderMap::new(), CredentialID::from(vec![1])).await;
 
         // Unauthenticated and bad-origin uploads must fail
         let bad_origin = app
@@ -1439,7 +1631,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             axum::serve(
                 listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                app.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .await
             .unwrap();
@@ -1840,5 +2032,173 @@ mod tests {
         assert!(!uploaded_path.exists());
 
         server_task.abort();
+    }
+
+    const ORIGIN: &str = "http://localhost:4173";
+
+    fn new_state(dir: &Path, extra_args: &[&str]) -> SharedState {
+        let path = dir.join("state.json");
+        let args = ["--origin", ORIGIN, "--state", path.to_str().unwrap()];
+        let config = Config::parse(args.iter().chain(extra_args).map(|arg| (*arg).to_owned()))
+            .unwrap()
+            .unwrap();
+        let persistent = PersistentState::load_or_create(&path).unwrap();
+        AppState::new(config, persistent).unwrap().0
+    }
+
+    fn new_passkey(state: &AppState) -> Passkey {
+        let (options, registration) = state
+            .webauthn
+            .start_passkey_registration(Uuid::new_v4(), "operator", "operator", None)
+            .unwrap();
+        let credential = SoftPasskey::new(true)
+            .do_registration(Url::parse(ORIGIN).unwrap(), options)
+            .unwrap();
+        state
+            .webauthn
+            .finish_passkey_registration(&credential, &registration)
+            .unwrap()
+    }
+
+    /// Registers a passkey directly and signs in with it; returns its ID and cookie.
+    async fn signed_in(state: &AppState, name: &str) -> (CredentialID, String) {
+        let key = new_passkey(state);
+        let id = key.cred_id().clone();
+        state.persistent.lock().await.passkeys.push(StoredPasskey {
+            key,
+            name: Some(name.to_owned()),
+            created_at: Some(1),
+            last_used_at: None,
+        });
+        let token = issue_session(state, &HeaderMap::new(), id.clone()).await;
+        (id, format!("{SESSION_COOKIE}={token}"))
+    }
+
+    fn with_cookie(mut request: Request<Body>, cookie: &str) -> Request<Body> {
+        request
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        request
+    }
+
+    fn cookie_headers(cookie: &str) -> HeaderMap {
+        HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())])
+    }
+
+    async fn send(state: &SharedState, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let response = build_router(state.clone()).oneshot(request).await.unwrap();
+        (response.status(), response_json(response).await)
+    }
+
+    #[tokio::test]
+    async fn removing_a_passkey_ends_its_sessions_but_keeps_the_last_one() {
+        let dir = tempdir().unwrap();
+        let state = new_state(dir.path(), &[]);
+        let (laptop, laptop_cookie) = signed_in(&state, "laptop").await;
+        let (phone, phone_cookie) = signed_in(&state, "phone").await;
+        let list = || Request::get("/api/passkeys").body(Body::empty()).unwrap();
+        let remove = |id: &CredentialID| post("/api/passkeys/remove", json!({ "id": id }));
+
+        assert_eq!(send(&state, list()).await.0, StatusCode::UNAUTHORIZED);
+        let (_, body) = send(&state, with_cookie(list(), &laptop_cookie)).await;
+        assert_eq!(body["passkeys"].as_array().unwrap().len(), 2);
+        assert_eq!(body["passkeys"][0]["name"], "laptop");
+        assert_eq!(body["passkeys"][0]["current"], true);
+        assert_eq!(body["passkeys"][1]["current"], false);
+
+        assert_eq!(
+            send(&state, remove(&phone)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, body) = send(&state, with_cookie(remove(&phone), &laptop_cookie)).await;
+        assert_eq!(
+            (status, &body["signedOut"]),
+            (StatusCode::OK, &json!(false))
+        );
+        let phone_headers = cookie_headers(&phone_cookie);
+        let phone_session = authenticated_session(&state, &phone_headers, false).await;
+        assert!(phone_session.is_none());
+        let saved = PersistentState::load_or_create(&state.config.state_file).unwrap();
+        assert_eq!(saved.passkeys.len(), 1);
+        assert_eq!(saved.passkeys[0].name.as_deref(), Some("laptop"));
+
+        let (status, body) = send(&state, with_cookie(remove(&laptop), &laptop_cookie)).await;
+        assert_eq!(
+            (status, &body["error"]),
+            (StatusCode::CONFLICT, &json!("last_passkey"))
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_passkey_needs_a_recent_sign_in() {
+        let dir = tempdir().unwrap();
+        let state = new_state(dir.path(), &[]);
+        let (_, cookie) = signed_in(&state, "laptop").await;
+        let (phone, _) = signed_in(&state, "phone").await;
+        for session in state.sessions.lock().await.values_mut() {
+            session.authenticated_at -= FRESH_AUTH_WINDOW + Duration::from_secs(1);
+        }
+        let request = post("/api/passkeys/remove", json!({ "id": phone }));
+        let (status, body) = send(&state, with_cookie(request, &cookie)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "recent_passkey_sign_in_required");
+        assert_eq!(state.persistent.lock().await.passkeys.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_keeps_the_session_but_replaces_its_token() {
+        let dir = tempdir().unwrap();
+        let state = new_state(dir.path(), &[]);
+        let (id, cookie) = signed_in(&state, "laptop").await;
+        let old = cookie_headers(&cookie);
+        let session = authenticated_session(&state, &old, false).await.unwrap();
+        let token = issue_session(&state, &old, id).await;
+        let new = cookie_headers(&format!("{SESSION_COOKIE}={token}"));
+        assert_eq!(
+            authenticated_session(&state, &new, true).await,
+            Some(session)
+        );
+        assert_eq!(authenticated_session(&state, &old, false).await, None);
+    }
+
+    #[tokio::test]
+    async fn state_files_without_passkey_details_still_load() {
+        let dir = tempdir().unwrap();
+        let state = new_state(dir.path(), &[]);
+        let key = new_passkey(&state);
+        let path = dir.path().join("old.json");
+        let old = json!({ "user_id": Uuid::new_v4(), "passkeys": [key] });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let loaded = PersistentState::load_or_create(&path).unwrap();
+        assert_eq!(loaded.passkeys[0].key, key);
+        assert_eq!(loaded.passkeys[0].name, None);
+        assert_eq!(serde_json::to_value(&loaded).unwrap()["passkeys"], old["passkeys"]);
+    }
+
+    #[test]
+    fn passkey_names_are_cleaned_up() {
+        assert_eq!(passkey_name("  Work\n laptop "), Some("Work laptop".into()));
+        assert_eq!(passkey_name(" \t "), None);
+        assert_eq!(passkey_name(&"é".repeat(100)).unwrap().chars().count(), 64);
+    }
+
+    #[tokio::test]
+    async fn full_challenge_list_refuses_by_default_and_can_evict() {
+        for (args, expected) in [
+            (&[][..], StatusCode::TOO_MANY_REQUESTS),
+            (&["--evict-oldest-challenge"][..], StatusCode::OK),
+        ] {
+            let dir = tempdir().unwrap();
+            let state = new_state(dir.path(), args);
+            signed_in(&state, "laptop").await;
+            for _ in 0..MAX_PENDING_CHALLENGES {
+                let (status, _) = send(&state, post("/api/auth/start", json!({}))).await;
+                assert_eq!(status, StatusCode::OK);
+            }
+            let (status, _) = send(&state, post("/api/auth/start", json!({}))).await;
+            assert_eq!(status, expected);
+            let pending = state.pending_authentication.lock().await.len();
+            assert_eq!(pending, MAX_PENDING_CHALLENGES);
+        }
     }
 }

@@ -78,6 +78,18 @@ The default agent state file is `$XDG_STATE_HOME/shellgate/agent.json`, or `~/.l
 
 Manage enrolled hosts offline via `shellgate hosts list` and `shellgate hosts revoke <ID_OR_NAME>`, or in the **Hosts** modal (which immediately drops active tunnels on revocation).
 
+## Manage Passkeys
+
+Use **Passkeys** in the toolbar to list, name, add and remove passkeys. Adding or removing one asks for your passkey again if you signed in more than five minutes ago. Removing a passkey signs out every session that used it and closes its terminals. The last passkey cannot be removed.
+
+Agents that verify passkeys themselves (`--require-passkey`) keep their own list, so a removed passkey still works there until you run **Hosts → Sync passkeys** for each of them.
+
+Sign-ins, failed sign-ins, passkey changes and terminal connections are logged to stdout with the client address. Behind a reverse proxy that is the proxy's address; use its access log to find the client.
+
+### Too many pending sign-ins
+
+At most 32 sign-ins can be pending at once, each for up to five minutes, and further ones are refused until some expire. Anyone who can reach the Hub can start a sign-in, so this can be used to block yours. If that happens, start the Hub with `--evict-oldest-challenge` to drop the oldest pending sign-in instead. A flood can then interrupt a sign-in in progress, so also limit requests to `/api/auth/start` per client at the proxy.
+
 ## Terminal Clipboard
 
 Shellgate handles OSC 52 clipboard writes, which lets tmux copy-mode yanks reach the browser clipboard. In tmux's default Emacs copy mode, press `Ctrl+B`, `[`, select with `Space` and the movement keys, then press `Enter`. In vi copy mode, use `v` to start the selection and `y` to copy it.

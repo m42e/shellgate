@@ -40,6 +40,11 @@ const hostsList = document.querySelector('#hosts-list');
 const enrollForm = document.querySelector('#enroll-form');
 const enrollOutput = document.querySelector('#enroll-output');
 
+const passkeysModal = document.querySelector('#passkeys-modal');
+const passkeysModalAlert = document.querySelector('#passkeys-modal-alert');
+const passkeysList = document.querySelector('#passkeys-list');
+const passkeyName = document.querySelector('#passkey-name');
+
 const RECONNECT_INITIAL_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30_000;
 const MAX_URL_NOTICES_PER_WINDOW = 5;
@@ -60,6 +65,7 @@ let clipboardNoticeTimer;
 let clipboardNoticeText = null;
 let clipboardNoticeTabId = null;
 let returningToLogin = false;
+let reconnectingPaused = false;
 let uploading = false;
 
 async function api(path, { method = 'GET', body, rawBody, headers, signal } = {}) {
@@ -704,6 +710,7 @@ async function checkSession() {
 }
 
 async function reconnectTabAfterDisconnect(tab) {
+  if (reconnectingPaused) return;
   if (!tabs.has(tab.id) || terminalShell.hidden || returningToLogin) return;
   const active = await checkSession();
   if (active === false || !tabs.has(tab.id)) return;
@@ -1071,6 +1078,7 @@ async function returnToLogin() {
   if (returningToLogin) return;
   returningToLogin = true;
   hostsModal.hidden = true;
+  passkeysModal.hidden = true;
   terminalShell.hidden = true;
   authView.hidden = false;
   closeAllLocalTabs();
@@ -1147,19 +1155,121 @@ document.querySelector('#hosts-close-button').addEventListener('click', () => {
   hostsModal.hidden = true;
 });
 
-document.querySelector('#add-passkey').addEventListener('click', async () => {
-  terminalStatus.hidden = true;
-  try {
-    await withFreshAuthRetry(() =>
-      registerPasskey('/api/passkeys/register/start', '/api/passkeys/register/finish'),
-    );
-    terminalStatus.textContent = 'Passkey added (use Hosts -> Sync passkeys for remote agents).';
-    terminalStatus.hidden = false;
-    window.setTimeout(() => { terminalStatus.hidden = true; }, 4000);
-  } catch (error) {
-    terminalStatus.textContent = error.message;
-    terminalStatus.hidden = false;
+const PASSKEY_ERRORS = {
+  last_passkey: 'This is the only passkey, so it cannot be removed.',
+  passkey_not_registered: 'This passkey is no longer registered.',
+  registration_unavailable: 'No more passkeys can be added right now.',
+};
+
+function formatDate(epochSeconds) {
+  return new Date(epochSeconds * 1000).toLocaleDateString(undefined, { dateStyle: 'medium' });
+}
+
+function passkeyRow(passkey, isLast) {
+  const title = document.createElement('div');
+  title.className = 'host-title';
+  const name = document.createElement('span');
+  name.textContent = passkey.name ?? 'Unnamed passkey';
+  title.append(name);
+  if (passkey.current) {
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.textContent = 'this session';
+    title.append(badge);
   }
+
+  const sub = document.createElement('div');
+  sub.className = 'host-sub';
+  sub.textContent = [
+    passkey.createdAt && `Added ${formatDate(passkey.createdAt)}`,
+    passkey.lastUsedAt && `Last sign-in ${formatDate(passkey.lastUsedAt)}`,
+  ].filter(Boolean).join(' · ');
+
+  const meta = document.createElement('div');
+  meta.className = 'host-meta';
+  meta.append(title, sub);
+
+  const remove = document.createElement('button');
+  remove.className = 'toolbar-button danger-button';
+  remove.textContent = 'Remove';
+  remove.disabled = isLast;
+  if (isLast) remove.title = PASSKEY_ERRORS.last_passkey;
+  let confirmed = false;
+  remove.addEventListener('click', () => {
+    if (confirmed) {
+      void removePasskey(passkey.id);
+      return;
+    }
+    confirmed = true;
+    remove.textContent = passkey.current ? 'Remove and sign out?' : 'Really remove?';
+  });
+
+  const row = document.createElement('div');
+  row.className = 'host-row';
+  row.append(meta, remove);
+  return row;
+}
+
+async function refreshPasskeys() {
+  const { passkeys } = await api('/api/passkeys');
+  passkeysList.replaceChildren(...passkeys.map(passkey => passkeyRow(passkey, passkeys.length === 1)));
+}
+
+/** Runs a passkey action and reports a failure in the dialog. */
+async function runPasskeyAction(action) {
+  passkeysModalAlert.hidden = true;
+  try {
+    await action();
+  } catch (error) {
+    if (error.code === 'sign_in_required') {
+      await returnToLogin();
+      return;
+    }
+    if (PASSKEY_ERRORS[error.code]) error.message = PASSKEY_ERRORS[error.code];
+    showError(error, passkeysModalAlert);
+  }
+}
+
+function removePasskey(id) {
+  return runPasskeyAction(async () => {
+    try {
+      const signedOut = await withoutReconnecting(async () => {
+        const result = await withFreshAuthRetry(
+          () => api('/api/passkeys/remove', { method: 'POST', body: { id } }),
+        );
+        if (result.signedOut) {
+          await showSignIn('You removed the passkey for this session. Sign in with another one.');
+        }
+        return result.signedOut;
+      });
+      if (signedOut) return;
+    } catch (error) {
+      await refreshPasskeys();
+      throw error;
+    }
+    await refreshPasskeys();
+  });
+}
+
+document.querySelector('#passkeys-button').addEventListener('click', () => {
+  passkeysModal.hidden = false;
+  void runPasskeyAction(refreshPasskeys);
+});
+document.querySelector('#passkeys-close-button').addEventListener('click', () => {
+  passkeysModal.hidden = true;
+});
+document.querySelector('#passkey-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const name = passkeyName.value.trim();
+  void runPasskeyAction(async () => {
+    await withFreshAuthRetry(() => registerPasskey(
+      '/api/passkeys/register/start',
+      '/api/passkeys/register/finish',
+      name ? { name } : {},
+    ));
+    passkeyName.value = '';
+    await refreshPasskeys();
+  });
 });
 
 document.querySelector('#fullscreen-button').addEventListener('click', toggleFullscreen);
@@ -1187,33 +1297,53 @@ document.querySelector('#terminal-status').addEventListener('click', () => {
   }
 });
 
-document.querySelector('#logout-button').addEventListener('click', async () => {
-  hostsModal.hidden = true;
-  terminalShell.hidden = true;
-  authView.hidden = false;
-  closeAllLocalTabs();
+/**
+ * Runs an action that may make the server close tabs. They must not report an
+ * expired session meanwhile; if the action fails, they reconnect afterwards.
+ */
+async function withoutReconnecting(action) {
+  reconnectingPaused = true;
   try {
-    await api('/api/logout', { method: 'POST', body: {} });
-  } catch (error) {
-    showError(error);
+    return await action();
   } finally {
-    await refreshAuthView();
+    reconnectingPaused = false;
+    for (const tab of tabs.values()) {
+      if (!tab.socket && tab.status === 'connected') void reconnectTabAfterDisconnect(tab);
+    }
   }
-});
+}
 
-document.querySelector('#logout-all-button').addEventListener('click', async () => {
+/** Leaves the workspace and closes all tabs along with their scrollback. */
+async function showSignIn(message) {
   hostsModal.hidden = true;
+  passkeysModal.hidden = true;
   terminalShell.hidden = true;
   authView.hidden = false;
+  authError.hidden = true;
   closeAllLocalTabs();
+  await refreshAuthView();
+  if (message && authError.hidden) showError(new Error(message));
+}
+
+async function signOut(path) {
   try {
-    await api('/api/logout/all', { method: 'POST', body: {} });
+    await withoutReconnecting(async () => {
+      await api(path, { method: 'POST', body: {} });
+      await showSignIn();
+    });
   } catch (error) {
-    showError(error);
-  } finally {
-    await refreshAuthView();
+    if (error.status === 401) {
+      await returnToLogin();
+      return;
+    }
+    // Pretending to be signed out would hide that the session still works.
+    terminalStatus.textContent = 'Sign-out failed, you are still signed in. Try again.';
+    terminalStatus.hidden = false;
   }
-});
+}
+
+document.querySelector('#logout-button').addEventListener('click', () => signOut('/api/logout'));
+document.querySelector('#logout-all-button').addEventListener('click', () => signOut('/api/logout/all'));
 
 window.addEventListener('resize', () => {
   if (activeTabId) fitTab(tabs.get(activeTabId));

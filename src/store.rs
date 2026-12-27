@@ -1,4 +1,10 @@
-use std::{fs, fs::OpenOptions, io::Write, path::Path};
+use std::{
+    fs,
+    fs::OpenOptions,
+    io::Write,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -20,10 +26,28 @@ pub struct EnrolledHost {
     pub created_at_epoch_secs: u64,
 }
 
+/// A passkey plus the details shown when managing it.
+///
+/// The passkey is flattened so that state files written before the extra
+/// fields existed still load.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredPasskey {
+    #[serde(flatten)]
+    pub key: Passkey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    /// Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<u64>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PersistentState {
     pub user_id: Uuid,
-    pub passkeys: Vec<Passkey>,
+    pub passkeys: Vec<StoredPasskey>,
     #[serde(default)]
     pub hub_identity_pkcs8: Option<String>,
     #[serde(default)]
@@ -70,6 +94,11 @@ impl PersistentState {
             store_json(path, &state)?;
         }
         Ok(state)
+    }
+
+    /// The bare passkeys, as used for WebAuthn and by hosts.
+    pub fn passkey_keys(&self) -> Vec<Passkey> {
+        self.passkeys.iter().map(|stored| stored.key.clone()).collect()
     }
 
     pub fn hub_identity(&self) -> Result<P256IdentityKey, String> {
@@ -125,6 +154,12 @@ impl AgentState {
     pub fn identity_key(&self) -> Result<P256IdentityKey, String> {
         P256IdentityKey::from_pkcs8_b64(&self.agent_pkcs8)
     }
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 pub fn store(path: &Path, state: &PersistentState) -> Result<(), String> {

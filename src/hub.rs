@@ -25,7 +25,7 @@ use uuid::Uuid;
 use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use crate::{
-    SharedState, api_error, authenticated_session,
+    Peer, SharedState, api_error, authenticated_session,
     config::validate_host_name,
     crypto::{
         decode_b64, encode_b64, public_key_fingerprint, random_bytes,
@@ -562,7 +562,7 @@ async fn sync_passkeys_start(
     };
     let (user_id, passkeys) = {
         let p = state.persistent.lock().await;
-        (p.user_id, p.passkeys.clone())
+        (p.user_id, p.passkey_keys())
     };
     let request_id = Uuid::new_v4();
     let (tx, rx) = oneshot::channel();
@@ -705,6 +705,7 @@ async fn host_preflight(
 
 async fn host_terminal_socket(
     State(state): State<SharedState>,
+    peer: Peer,
     AxumPath(host_id): AxumPath<Uuid>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -728,7 +729,7 @@ async fn host_terminal_socket(
         .max_message_size(MAX_WIRE_FRAME_BYTES)
         .max_frame_size(MAX_WIRE_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            handle_browser_host_ws(socket, state, host, session_hash).await;
+            handle_browser_host_ws(socket, state, peer, host, session_hash).await;
         })
         .into_response())
 }
@@ -736,6 +737,7 @@ async fn host_terminal_socket(
 async fn handle_browser_host_ws(
     mut socket: WebSocket,
     state: SharedState,
+    peer: Peer,
     host: Arc<ConnectedHost>,
     browser_session_hash: [u8; 32],
 ) {
@@ -833,6 +835,7 @@ async fn handle_browser_host_ws(
         return;
     }
 
+    tracing::info!(%peer, host = %host.name, "terminal opened");
     let mut heartbeat = interval(Duration::from_secs(15));
     heartbeat.reset();
     let mut last_pong = Instant::now();
@@ -900,6 +903,7 @@ async fn handle_browser_host_ws(
         }
     }
 
+    tracing::info!(%peer, host = %host.name, "terminal closed");
     let _ = timeout(Duration::from_secs(1), sender.send(Message::Close(None))).await;
     host.sessions.lock().await.remove(&session_id);
     let _ = host
@@ -1300,7 +1304,7 @@ async fn handle_agent_join(mut socket: WebSocket, state: SharedState) {
         (
             hub_key.public_key_b64(),
             persistent.user_id,
-            persistent.passkeys.clone(),
+            persistent.passkey_keys(),
         )
     };
 

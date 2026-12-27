@@ -51,7 +51,7 @@
         </div>
         <div class="toolbar-actions">
           <button id="hosts-button" class="toolbar-button" title="Manage enrolled hosts">Hosts</button>
-          <button id="add-passkey" class="toolbar-button" title="Add another passkey (requires a recent sign-in)">Add passkey</button>
+          <button id="passkeys-button" class="toolbar-button" title="Add or remove passkeys">Passkeys</button>
           <button id="fullscreen-button" class="toolbar-button icon-button" title="Toggle fullscreen">⛶<span class="sr-only">Toggle fullscreen</span></button>
           <button id="logout-button" class="toolbar-button" title="Sign out of this browser">Sign out</button>
           <button id="logout-all-button" class="toolbar-button danger-button" title="Sign out all active browser sessions">Sign out all</button>
@@ -107,6 +107,31 @@
             <button type="submit" class="primary-button compact-button">Generate join token</button>
           </div>
           <div id="enroll-output" class="enroll-output" hidden></div>
+        </form>
+      </section>
+    </div>
+
+    <div id="passkeys-modal" class="modal-backdrop" hidden>
+      <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="passkeys-modal-title">
+        <header class="modal-header">
+          <div>
+            <h2 id="passkeys-modal-title">Passkeys</h2>
+            <p class="modal-subtitle">Removing a passkey also signs out every session that used it. Hosts that verify passkeys themselves keep their own list: use Hosts → Sync passkeys after adding or removing one.</p>
+          </div>
+          <button id="passkeys-close-button" class="toolbar-button">Close</button>
+        </header>
+
+        <div id="passkeys-modal-alert" class="modal-alert" role="alert" hidden></div>
+        <div id="passkeys-list" class="hosts-list"></div>
+
+        <form id="passkey-form" class="modal-section enroll-form">
+          <div class="enroll-fields">
+            <div>
+              <label for="passkey-name">Name for a new passkey</label>
+              <input id="passkey-name" type="text" maxlength="64" placeholder="Work laptop" autocomplete="off" />
+            </div>
+            <button type="submit" class="primary-button compact-button">Add passkey</button>
+          </div>
         </form>
       </section>
     </div>

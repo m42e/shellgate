@@ -26,6 +26,9 @@ pub struct Config {
     pub host_name: String,
     pub enable_local: bool,
     pub session_idle_secs: u64,
+    /// When too many sign-ins are pending, drop the oldest one instead of
+    /// refusing new ones.
+    pub evict_oldest_challenge: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +92,7 @@ impl Config {
         let mut host_name = None;
         let mut enable_local = true;
         let mut session_idle_secs = DEFAULT_SESSION_IDLE_SECS;
+        let mut evict_oldest_challenge = false;
         let mut args = args.into_iter();
 
         while let Some(arg) = args.next() {
@@ -100,6 +104,7 @@ impl Config {
                 "--tls-key" => tls_key = Some(PathBuf::from(next_value(&mut args, &arg)?)),
                 "--host-name" => host_name = Some(next_value(&mut args, &arg)?),
                 "--no-local" => enable_local = false,
+                "--evict-oldest-challenge" => evict_oldest_challenge = true,
                 "--session-idle-secs" => {
                     let raw = next_value(&mut args, &arg)?;
                     session_idle_secs = raw
@@ -184,6 +189,7 @@ impl Config {
             host_name,
             enable_local,
             session_idle_secs,
+            evict_oldest_challenge,
         }))
     }
 }
@@ -471,7 +477,7 @@ fn print_help() {
          Hub usage:\n  \
            shellgate [--listen IP:PORT] [--origin URL] [--state FILE]\n            \
                      [--tls-cert FILE --tls-key FILE] [--host-name NAME]\n            \
-                     [--no-local] [--session-idle-secs SECS]\n\n\
+                     [--no-local] [--session-idle-secs SECS] [--evict-oldest-challenge]\n\n\
          Agent usage:\n  \
            shellgate agent join --hub URL [--name NAME] [--state FILE]\n                       \
                                 [--token-stdin | --token-file PATH]\n                       \
@@ -484,7 +490,9 @@ fn print_help() {
            shellgate hosts list   [--state FILE]\n  \
            shellgate hosts revoke <HOST_ID_OR_NAME> [--state FILE]\n\n\
          Defaults to 127.0.0.1:4173 and http://localhost:4173.\n\
-         Non-loopback hub listeners and agent connections require TLS."
+         Non-loopback hub listeners and agent connections require TLS.\n\n\
+         --evict-oldest-challenge  When too many sign-ins are pending, drop the\n\
+         oldest instead of refusing new ones (default: refuse)."
     );
 }
 
@@ -505,6 +513,7 @@ mod tests {
         assert_eq!(config.origin_header, "http://localhost:4173");
         assert_eq!(config.rp_id, "localhost");
         assert!(config.enable_local);
+        assert!(!config.evict_oldest_challenge);
     }
 
     #[test]
