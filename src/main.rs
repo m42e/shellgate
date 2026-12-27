@@ -42,6 +42,9 @@ use crate::{
 };
 
 const SESSION_COOKIE: &str = "shellgate_session";
+/// With this prefix, browsers only accept the cookie from this exact host over
+/// HTTPS, so other subdomains cannot set it.
+const SECURE_SESSION_COOKIE: &str = "__Host-shellgate_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const FRESH_AUTH_WINDOW: Duration = Duration::from_secs(5 * 60);
 const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -480,7 +483,7 @@ async fn security_headers(request: axum::extract::Request, next: Next) -> Respon
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         ),
     );
     headers.insert(
@@ -643,13 +646,35 @@ struct AuthenticationFinishRequest {
     credential: PublicKeyCredential,
 }
 
+/// Writes the state file without blocking the async threads.
+///
+/// Callers keep `persistent` locked meanwhile, so that writes stay in order, and
+/// run under `to_completion`.
+pub(crate) async fn persist(state: &AppState, persistent: &PersistentState) -> Result<(), String> {
+    let path = state.config.state_file.clone();
+    let snapshot = persistent.clone();
+    tokio::task::spawn_blocking(move || store::store(&path, &snapshot))
+        .await
+        .map_err(|error| format!("state writer failed: {error}"))?
+}
+
+/// Finishes a request even if the client disconnects, which would otherwise
+/// cancel it at the next await. Without this, a passkey could be removed while
+/// its sessions stay valid.
+pub(crate) async fn to_completion(request: impl Future<Output = Response> + Send + 'static) -> Response {
+    tokio::spawn(request).await.unwrap_or_else(|error| {
+        tracing::error!(%error, "request handler failed");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+    })
+}
+
 async fn setup_register_finish(
     State(state): State<SharedState>,
     peer: Peer,
     headers: HeaderMap,
     Json(request): Json<RegistrationFinishRequest>,
 ) -> Response {
-    finish_registration(&state, &peer, &headers, request, true).await
+    to_completion(finish_registration(state, peer, headers, request, true)).await
 }
 
 async fn extra_register_finish(
@@ -658,17 +683,17 @@ async fn extra_register_finish(
     headers: HeaderMap,
     Json(request): Json<RegistrationFinishRequest>,
 ) -> Response {
-    finish_registration(&state, &peer, &headers, request, false).await
+    to_completion(finish_registration(state, peer, headers, request, false)).await
 }
 
 async fn finish_registration(
-    state: &SharedState,
-    peer: &Peer,
-    headers: &HeaderMap,
+    state: SharedState,
+    peer: Peer,
+    headers: HeaderMap,
     request: RegistrationFinishRequest,
     is_setup: bool,
 ) -> Response {
-    if !origin_is_valid(state, headers) {
+    if !origin_is_valid(&state, &headers) {
         return api_error(StatusCode::FORBIDDEN, "origin_rejected");
     }
     let pending = state
@@ -682,13 +707,13 @@ async fn finish_registration(
     if pending.expires_at <= Instant::now() {
         return api_error(StatusCode::BAD_REQUEST, "challenge_expired");
     }
-    let current_session = authenticated_session(state, headers, false).await;
+    let current_session = authenticated_session(&state, &headers, false).await;
     match (&pending.owner, is_setup) {
         (RegistrationOwner::Bootstrap, true) => {
             let Some(token) = request.bootstrap_token.as_deref() else {
                 return api_error(StatusCode::UNAUTHORIZED, "setup_code_required");
             };
-            if !bootstrap_is_valid(state, token).await {
+            if !bootstrap_is_valid(&state, token).await {
                 return api_error(StatusCode::UNAUTHORIZED, "setup_code_invalid_or_expired");
             }
         }
@@ -731,7 +756,7 @@ async fn finish_registration(
             created_at: Some(unix_now()),
             last_used_at: None,
         });
-        if let Err(error) = store(&state.config.state_file, &persistent) {
+        if let Err(error) = persist(&state, &persistent).await {
             persistent.passkeys.pop();
             tracing::error!(%error, "failed to persist passkey");
             return api_error(
@@ -745,8 +770,8 @@ async fn finish_registration(
 
     if matches!(pending.owner, RegistrationOwner::Bootstrap) {
         *state.bootstrap.lock().await = None;
-        let token = issue_session(state, headers, credential_id).await;
-        cookie_json(state, json!({ "ok": true }), &token)
+        let token = issue_session(&state, &headers, credential_id).await;
+        with_session_cookie(&state, json!({ "ok": true }), &token, SESSION_TTL)
     } else {
         Json(json!({ "ok": true })).into_response()
     }
@@ -806,6 +831,15 @@ async fn remove_passkey(
     headers: HeaderMap,
     Json(request): Json<RemovePasskeyRequest>,
 ) -> Response {
+    to_completion(remove_passkey_now(state, peer, headers, request)).await
+}
+
+async fn remove_passkey_now(
+    state: SharedState,
+    peer: Peer,
+    headers: HeaderMap,
+    request: RemovePasskeyRequest,
+) -> Response {
     if !origin_is_valid(&state, &headers) {
         return api_error(StatusCode::FORBIDDEN, "origin_rejected");
     }
@@ -825,7 +859,7 @@ async fn remove_passkey(
         return api_error(StatusCode::CONFLICT, "last_passkey");
     }
     let removed = persistent.passkeys.remove(index);
-    if let Err(error) = store(&state.config.state_file, &persistent) {
+    if let Err(error) = persist(&state, &persistent).await {
         persistent.passkeys.insert(index, removed);
         tracing::error!(%error, "failed to persist passkey removal");
         return api_error(
@@ -910,6 +944,15 @@ async fn auth_finish(
     headers: HeaderMap,
     Json(request): Json<AuthenticationFinishRequest>,
 ) -> Response {
+    to_completion(finish_authentication(state, peer, headers, request)).await
+}
+
+async fn finish_authentication(
+    state: SharedState,
+    peer: Peer,
+    headers: HeaderMap,
+    request: AuthenticationFinishRequest,
+) -> Response {
     if !origin_is_valid(&state, &headers) {
         return api_error(StatusCode::FORBIDDEN, "origin_rejected");
     }
@@ -946,7 +989,7 @@ async fn auth_finish(
     let credential_changed = stored.key.update_credential(&result) == Some(true);
     stored.last_used_at = Some(unix_now());
     let name = stored.name.clone();
-    if let Err(error) = store(&state.config.state_file, &persistent) {
+    if let Err(error) = persist(&state, &persistent).await {
         tracing::error!(%error, "failed to persist updated passkey state");
         // Losing only the last-used time is no reason to refuse the sign-in.
         if credential_changed {
@@ -961,21 +1004,21 @@ async fn auth_finish(
     let token = issue_session(&state, &headers, result.cred_id().clone()).await;
     drop(persistent);
     tracing::info!(%peer, name = name.as_deref().unwrap_or("unnamed"), "signed in");
-    cookie_json(&state, json!({ "ok": true }), &token)
+    with_session_cookie(&state, json!({ "ok": true }), &token, SESSION_TTL)
 }
 
 async fn logout(State(state): State<SharedState>, peer: Peer, headers: HeaderMap) -> Response {
     if !origin_is_valid(&state, &headers) {
         return api_error(StatusCode::FORBIDDEN, "origin_rejected");
     }
-    if let Some(token) = cookie_value(&headers) {
+    if let Some(token) = cookie_value(&state, &headers) {
         let ended = state.sessions.lock().await.remove(&token_hash(&token));
         if let Some(session) = ended {
             state.hub.close_browser_sessions_for_cookie(&session.id).await;
             tracing::info!(%peer, "signed out");
         }
     }
-    clear_cookie_json(&state, json!({ "ok": true }))
+    with_session_cookie(&state, json!({ "ok": true }), "", Duration::ZERO)
 }
 
 async fn logout_all(State(state): State<SharedState>, peer: Peer, headers: HeaderMap) -> Response {
@@ -988,41 +1031,36 @@ async fn logout_all(State(state): State<SharedState>, peer: Peer, headers: Heade
     state.sessions.lock().await.clear();
     state.hub.close_all_browser_sessions().await;
     tracing::info!(%peer, "signed out all sessions");
-    clear_cookie_json(&state, json!({ "ok": true }))
+    with_session_cookie(&state, json!({ "ok": true }), "", Duration::ZERO)
 }
 
-fn clear_cookie_json(state: &AppState, body: serde_json::Value) -> Response {
-    let mut response = Json(body).into_response();
-    let cookie = format!(
-        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
-        if state.config.origin.scheme() == "https" {
-            "; Secure"
-        } else {
-            ""
-        },
-    );
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
+fn session_cookie_name(config: &Config) -> &'static str {
+    if config.origin.scheme() == "https" {
+        SECURE_SESSION_COOKIE
+    } else {
+        SESSION_COOKIE
     }
-    response
 }
 
-fn cookie_json(state: &AppState, body: serde_json::Value, token: &str) -> Response {
+/// A JSON response that also sets the session cookie; a zero `max_age` deletes it.
+fn with_session_cookie(
+    state: &AppState,
+    body: serde_json::Value,
+    token: &str,
+    max_age: Duration,
+) -> Response {
+    let name = session_cookie_name(&state.config);
+    let secure = if state.config.origin.scheme() == "https" {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie = format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
-        SESSION_TTL.as_secs(),
-        if state.config.origin.scheme() == "https" {
-            "; Secure"
-        } else {
-            ""
-        },
+        "{name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
+        max_age.as_secs(),
     );
-    let mut response = Json(body).into_response();
     match HeaderValue::from_str(&cookie) {
-        Ok(value) => {
-            response.headers_mut().insert(header::SET_COOKIE, value);
-            response
-        }
+        Ok(value) => ([(header::SET_COOKIE, value)], Json(body)).into_response(),
         Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "session_cookie_failed"),
     }
 }
@@ -1057,14 +1095,15 @@ pub(crate) fn new_opaque_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-fn cookie_value(headers: &HeaderMap) -> Option<String> {
+fn cookie_value(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let name = session_cookie_name(&state.config);
     headers
         .get(header::COOKIE)?
         .to_str()
         .ok()?
         .split(';')
         .map(str::trim)
-        .find_map(|cookie| cookie.strip_prefix(&format!("{SESSION_COOKIE}=")))
+        .find_map(|cookie| cookie.strip_prefix(name)?.strip_prefix('='))
         .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .map(ToOwned::to_owned)
 }
@@ -1083,7 +1122,7 @@ pub(crate) async fn authenticated_session(
     headers: &HeaderMap,
     require_fresh: bool,
 ) -> Option<SessionId> {
-    let token = cookie_value(headers)?;
+    let token = cookie_value(state, headers)?;
     let digest = token_hash(&token);
     let now = Instant::now();
     let max_idle = idle_ttl(state);
@@ -1139,7 +1178,7 @@ async fn issue_session(
     sessions.retain(|_, session| {
         session.expires_at > now && now.duration_since(session.last_seen_at) <= max_idle
     });
-    let renewed = cookie_value(headers).and_then(|old| sessions.remove(&token_hash(&old)));
+    let renewed = cookie_value(state, headers).and_then(|old| sessions.remove(&token_hash(&old)));
     if sessions.len() >= 32
         && let Some(oldest) = sessions
             .iter()
@@ -2159,6 +2198,41 @@ mod tests {
             Some(session)
         );
         assert_eq!(authenticated_session(&state, &old, false).await, None);
+    }
+
+    #[tokio::test]
+    async fn https_uses_a_host_only_cookie() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let args = [
+            "--origin",
+            "https://terminal.example.test",
+            "--state",
+            path.to_str().unwrap(),
+        ];
+        let config = Config::parse(args.map(str::to_owned)).unwrap().unwrap();
+        let persistent = PersistentState::load_or_create(&path).unwrap();
+        let state = AppState::new(config, persistent).unwrap().0;
+
+        let id = CredentialID::from(vec![1, 2, 3]);
+        let token = issue_session(&state, &HeaderMap::new(), id).await;
+        let response = with_session_cookie(&state, json!({}), &token, SESSION_TTL);
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with("__Host-shellgate_session="));
+        assert!(cookie.contains("; Path=/;") && cookie.ends_with("; Secure"));
+
+        let accepted = cookie_headers(cookie.split(';').next().unwrap());
+        assert!(
+            authenticated_session(&state, &accepted, false)
+                .await
+                .is_some()
+        );
+        let unprefixed = cookie_headers(&format!("{SESSION_COOKIE}={token}"));
+        assert!(
+            authenticated_session(&state, &unprefixed, false)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]

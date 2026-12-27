@@ -6,7 +6,7 @@ It runs as a **Hub** (with optional local shell access) and lightweight **Agents
 
 ## Build
 
-Install Rust and Node.js, then build the frontend assets and the executable:
+Install Rust and Node.js, then fetch the third-party frontend assets and build the executable:
 
 ```sh
 npm --prefix web ci
@@ -16,7 +16,7 @@ cargo test
 cargo build --release
 ```
 
-The resulting `target/release/shellgate` serves all assets from the executable (for both Hub and Agent modes). Node.js and npm are needed only when building or changing the frontend.
+The resulting `target/release/shellgate` serves all assets from the executable (for both Hub and Agent modes). Node.js and npm are needed only for building. After changing files in `web/src`, `cargo build` is enough.
 
 ## Run locally (Hub + local shell)
 
@@ -110,3 +110,7 @@ Shellgate sets `TERM=xterm-256color`; `tmux info | grep Ms` should show the OSC 
 - **Host/Session Isolation:** Every agent connection authenticates mutually via fresh nonces + P-256 signatures against pinned identities, rejects browser `Origin` headers on agent endpoints, scopes multiplexed session IDs strictly per agent connection, and enforces per-session credit flow control.
 - **Browser Openers (`src/opener.rs`):** On Unix, `BROWSER`, `shellgate-open`, `xdg-open`, `gio open`, `sensible-browser`, and `open` forward HTTP(S) URLs over a private socket in `XDG_RUNTIME_DIR` (when safe) or temp dir back to the browser tab as a rate-limited, click-to-open confirmation banner showing the requesting host name (no silent auto-popups).
 - **Encrypted File Uploads:** Drop files (up to 50 MiB) onto a connected terminal tab to stream AES-256-GCM encrypted chunks to the target host's private temp directory. Returned paths are validated against control characters and shell-quoted before pasting; uploaded files are deleted automatically when the terminal session closes.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The bundled Hack Nerd Font has its own license, see [web/src/fonts/LICENSE.md](web/src/fonts/LICENSE.md).

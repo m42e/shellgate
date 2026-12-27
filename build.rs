@@ -1,41 +1,44 @@
 use std::{env, fs, path::Path};
 
-const ASSETS: &[&str] = &[
+const SOURCES: &[&str] = &[
     "index.html",
     "app.js",
     "webauthn.js",
     "e2ee.js",
     "style.css",
-    "vendor/xterm.js",
-    "vendor/xterm.css",
-    "vendor/addon-fit.js",
-    "vendor/LICENSE-xterm.txt",
-    "vendor/LICENSE-addon-fit.txt",
     "fonts/HackNerdFontMono-Regular.ttf",
     "fonts/HackNerdFontMono-Bold.ttf",
     "fonts/LICENSE.md",
     "fonts/README.md",
 ];
 
-fn main() {
-    println!("cargo:rerun-if-changed=web/static");
-    let source = Path::new("web/static");
-    let output = Path::new(&env::var_os("OUT_DIR").expect("OUT_DIR missing")).join("static");
-    fs::create_dir_all(output.join("vendor")).expect("create embedded asset directory");
-    fs::create_dir_all(output.join("fonts")).expect("create embedded font directory");
+/// Copied out of the npm packages by `web/build.mjs`.
+const VENDORED: &[&str] = &[
+    "xterm.js",
+    "xterm.css",
+    "addon-fit.js",
+    "LICENSE-xterm.txt",
+    "LICENSE-addon-fit.txt",
+];
 
-    for asset in ASSETS {
+fn main() {
+    let output = Path::new(&env::var_os("OUT_DIR").expect("OUT_DIR missing")).join("static");
+    copy_assets(Path::new("web/src"), &output, SOURCES);
+    copy_assets(Path::new("web/vendor"), &output.join("vendor"), VENDORED);
+}
+
+fn copy_assets(source: &Path, output: &Path, assets: &[&str]) {
+    println!("cargo:rerun-if-changed={}", source.display());
+    for asset in assets {
         let from = source.join(asset);
-        let to = output.join(asset);
         if !from.is_file() {
             panic!(
-                "missing frontend asset {}; run `npm --prefix web install && npm --prefix web run build` first",
+                "missing frontend asset {}; run `npm --prefix web ci && npm --prefix web run build` first",
                 from.display()
             );
         }
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).expect("create asset subdirectory");
-        }
+        let to = output.join(asset);
+        fs::create_dir_all(to.parent().unwrap_or(output)).expect("create asset subdirectory");
         fs::copy(from, to).expect("copy embedded frontend asset");
     }
 }

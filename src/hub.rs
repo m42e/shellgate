@@ -32,15 +32,15 @@ use crate::{
         tunnel_auth_transcript, verify_p256_public_key_bytes, verify_p256_signature,
     },
     host_runtime::MAX_UPLOAD_BYTES,
-    new_opaque_token, origin_is_valid,
+    new_opaque_token, origin_is_valid, persist,
     protocol::{
         AgentAuth, AgentHello, AgentToHubControl, BrowserE2eeHello, BrowserSessionChallenge,
         FrameKind, HubAuthOk, HubChallenge, HubToAgentControl, JoinRequest, JoinResponse,
         MAX_UPLOAD_CHUNK_PLAIN_BYTES, MAX_WIRE_FRAME_BYTES, WIRE_VERSION, WireFrame,
     },
     session_is_active,
-    store::{EnrolledHost, store},
-    token_hash, touch_session,
+    store::EnrolledHost,
+    to_completion, token_hash, touch_session,
 };
 
 const ENROLLMENT_TTL: Duration = Duration::from_secs(15 * 60);
@@ -482,6 +482,15 @@ async fn update_host_policy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    to_completion(update_host_policy_now(state, host_id, headers, body)).await
+}
+
+async fn update_host_policy_now(
+    state: SharedState,
+    host_id: Uuid,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if !origin_is_valid(&state, &headers) {
         return api_error(StatusCode::FORBIDDEN, "origin_rejected");
     }
@@ -503,7 +512,7 @@ async fn update_host_policy(
     if let Some(passkey) = req.require_passkey {
         host.require_passkey = passkey;
     }
-    if store(&state.config.state_file, &persistent).is_err() {
+    if persist(&state, &persistent).await.is_err() {
         if let Some(h) = persistent.hosts.iter_mut().find(|h| h.id == host_id) {
             *h = old;
         }
@@ -523,6 +532,10 @@ async fn revoke_host(
     AxumPath(host_id): AxumPath<Uuid>,
     headers: HeaderMap,
 ) -> Response {
+    to_completion(revoke_host_now(state, host_id, headers)).await
+}
+
+async fn revoke_host_now(state: SharedState, host_id: Uuid, headers: HeaderMap) -> Response {
     if !origin_is_valid(&state, &headers) {
         return api_error(StatusCode::FORBIDDEN, "origin_rejected");
     }
@@ -535,7 +548,7 @@ async fn revoke_host(
         return api_error(StatusCode::NOT_FOUND, "host_not_found");
     };
     let removed = persistent.hosts.remove(pos);
-    if store(&state.config.state_file, &persistent).is_err() {
+    if persist(&state, &persistent).await.is_err() {
         persistent.hosts.insert(pos, removed);
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "state_persistence_failed");
     }
@@ -1290,7 +1303,7 @@ async fn handle_agent_join(mut socket: WebSocket, state: SharedState) {
             return;
         };
         persistent.hosts.push(enrolled_host.clone());
-        if store(&state.config.state_file, &persistent).is_err() {
+        if persist(&state, &persistent).await.is_err() {
             persistent.hosts.pop();
             let _ = socket
                 .send(Message::Text(
